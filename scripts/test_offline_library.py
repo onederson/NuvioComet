@@ -528,5 +528,53 @@ class TestOfflineLibrary(unittest.TestCase):
         self.assertEqual(merged[3]["url"], "https://tb/2")
 
 
+    # 12. _download_item tenta a próxima fonte quando a 1ª falha e não repete o mesmo hash
+    def test_download_item_tries_next_source(self):
+        h1 = "a" * 40
+        h2 = "b" * 40
+        streams = [
+            {"name": "▶ Assistir\n720p", "description": "🇧🇷 Dublado · 720p",
+             "url": f"https://x/tok/playback/{h1}/1/0/6/18?a=1"},
+            {"name": "⚡ 720p\n🇧🇷 Dublado", "description": "TorBox · WEB-DL 720p",
+             "url": f"https://x/tok/playback/{h1}/1/0/6/18?a=2"},
+            {"name": "⚡ 720p\n🇧🇷 Dublado", "description": "TorBox · WEB-DL 720p 2",
+             "url": f"https://x/tok/playback/{h2}/1/0/6/18"},
+            {"name": "🌐 1080p\n🇧🇷 PT-BR", "description": "Link direto (FenixFlix) Dublado",
+             "url": "http://1.2.3.4/v.mp4"},
+        ]
+        self.assertEqual(offline_library.candidate_key(streams[0]["url"]), h1)
+        self.assertIsNone(offline_library.pick_download_candidate(streams[:2], exclude={h1}))
+
+        tried = []
+
+        async def fake_cand(client, item, cand):
+            tried.append(cand["url"])
+            st = "ok" if len(tried) == 3 else "probe_failed"
+            return {"status": st, "media_id": item["media_id"]}
+
+        async def fake_streams(client, mt, mid):
+            return streams
+
+        item = {"media_id": "tt1:6:18", "media_type": "series", "imdb": "tt1", "title": "X",
+                "season": 6, "episode": 18}
+        with patch.object(offline_library, "_fetch_comet_streams", side_effect=fake_streams),              patch.object(offline_library, "_download_candidate", side_effect=fake_cand):
+            res = asyncio.run(offline_library._download_item(None, item))
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(len(tried), 3)
+        self.assertEqual(len({offline_library.candidate_key(u) for u in tried}), 3)
+        self.assertEqual(tried[-1], "http://1.2.3.4/v.mp4")
+
+        # Todas falham: para em MAX_CANDIDATE_TRIES e devolve a última falha
+        tried.clear()
+
+        async def always_fail(client, item, cand):
+            tried.append(cand["url"])
+            return {"status": "error", "media_id": item["media_id"]}
+
+        with patch.object(offline_library, "_fetch_comet_streams", side_effect=fake_streams),              patch.object(offline_library, "_download_candidate", side_effect=always_fail):
+            res = asyncio.run(offline_library._download_item(None, item))
+        self.assertEqual(res["status"], "error")
+        self.assertEqual(len(tried), offline_library.MAX_CANDIDATE_TRIES)
+
 if __name__ == "__main__":
     unittest.main()

@@ -594,5 +594,68 @@ class TestDirectArchive(unittest.TestCase):
         self.assertNotIn("127.0.0.1:8000", src)
 
 
+    # 14. Torrent em cache cujo arquivo dá 404: 1ª falha marca, 2ª apaga do TorBox, do estado e do banco
+    def test_keepalive_removes_broken_torrent(self):
+        now = int(time.time())
+        state = {
+            "watched": {"tt1845307": {"name": "2 Broke Girls"}},
+            "episodes": {
+                "tt1845307:6:18": {"info_hash": "c1f2", "torrent_id": 9, "title": "bad", "height": 720,
+                                    "created_at": now, "last_keepalive_at": now},
+                "tt1845307:6:19": {"info_hash": "d3e4", "torrent_id": 10, "title": "good", "height": 720,
+                                    "created_at": now, "last_keepalive_at": now},
+            },
+        }
+        direct_archive._save_state(state, self.state_file)
+
+        class Resp:
+            def __init__(self, code=200, data=None):
+                self.status_code = code
+                self._data = data
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return self._data
+
+        class FakeClient:
+            def __init__(self, *a, **k):
+                self.deleted = []
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+            async def get(self, url, params=None, headers=None, timeout=None, follow_redirects=False):
+                if "checkcached" in url:
+                    return Resp(200, {"data": {"c1f2": {"name": "bad"}, "d3e4": {"name": "good"}}})
+                if "requestdl" in url:
+                    return Resp(200, {"data": f"https://cdn/{params['torrent_id']}"})
+                return Resp(404 if url.endswith("/9") else 206)
+            async def post(self, url, headers=None, json=None, timeout=None):
+                deleted.append(json["torrent_id"])
+                return Resp(200, {"success": True})
+
+        deleted = []
+        removed = []
+
+        async def fake_remove(h):
+            removed.append(h)
+
+        async def noop():
+            return None
+
+        with patch.object(direct_archive, "_torbox_key", return_value="k"),              patch.object(direct_archive.httpx, "AsyncClient", FakeClient),              patch.object(direct_archive, "remove_hash_from_db", side_effect=fake_remove),              patch.object(direct_archive, "sync_all_to_db", side_effect=noop):
+            asyncio.run(direct_archive._keepalive_and_verify())
+            st = direct_archive._load_state(self.state_file)
+            self.assertEqual(st["episodes"]["tt1845307:6:18"]["verify_fail_count"], 1)
+            self.assertIn("last_verified_at", st["episodes"]["tt1845307:6:19"])
+            self.assertEqual(deleted, [])
+
+            asyncio.run(direct_archive._keepalive_and_verify())
+            st = direct_archive._load_state(self.state_file)
+            self.assertNotIn("tt1845307:6:18", st["episodes"])
+            self.assertIn("tt1845307:6:19", st["episodes"])
+            self.assertEqual(deleted, [9])
+            self.assertEqual(removed, ["c1f2"])
+
 if __name__ == "__main__":
     unittest.main()

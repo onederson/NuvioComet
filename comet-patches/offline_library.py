@@ -74,6 +74,7 @@ MAX_EP_GB = float(os.environ.get("OFFLINE_MAX_EP_GB", "4.0"))
 MAX_MOVIE_GB = float(os.environ.get("OFFLINE_MAX_MOVIE_GB", "12.0"))
 LOCAL_COMET_URL = "http://127.0.0.1:8000"
 PLAYER_UA = "ExoPlayerLib/2.19.1"
+MAX_CANDIDATE_TRIES = 3  # fontes tentadas por item antes de desistir
 PIECE_LENGTH = 512 * 1024
 
 # Estado em memória
@@ -429,10 +430,20 @@ def parse_size_bytes(text: str) -> int | None:
         return None
 
 
+_PLAYBACK_HASH_RE = re.compile(r"/playback/([0-9a-fA-F]{40})/")
+
+
+def candidate_key(url: str) -> str:
+    """Identifica a fonte: o hash do /playback/<hash>/ (mesmo torrent em links diferentes) ou a própria URL."""
+    m = _PLAYBACK_HASH_RE.search(url or "")
+    return m.group(1).lower() if m else (url or "").strip()
+
+
 def pick_download_candidate(
     streams: list[dict],
     prefer_dub: bool = True,
     max_bytes: int | None = None,
+    exclude: set[str] | None = None,
 ) -> dict | None:
     if not streams or not isinstance(streams, list):
         return None
@@ -446,6 +457,8 @@ def pick_download_candidate(
             continue
         url = url.strip()
         if not url or url.startswith("ftp://"):
+            continue
+        if exclude and candidate_key(url) in exclude:
             continue
 
         name = str(st.get("name") or "")
@@ -956,9 +969,32 @@ async def _download_item(client: httpx.AsyncClient, job_item: dict) -> dict:
         return {"status": "not_found", "media_id": media_id}
 
     max_bytes = int(MAX_MOVIE_GB * 1024**3) if media_type == "movie" else int(MAX_EP_GB * 1024**3)
-    cand = pick_download_candidate(streams, prefer_dub=prefer_dub, max_bytes=max_bytes)
-    if not cand:
-        return {"status": "no_candidate", "media_id": media_id}
+    tried: set[str] = set()
+    last_res: dict | None = None
+    for _attempt in range(MAX_CANDIDATE_TRIES):
+        cand = pick_download_candidate(streams, prefer_dub=prefer_dub, max_bytes=max_bytes, exclude=tried)
+        if not cand:
+            break
+        tried.add(candidate_key(cand["url"]))
+        res = await _download_candidate(client, job_item, cand)
+        if res.get("status") in ("ok", "cancelled", "low_disk") or _CANCEL_FLAG:
+            return res
+        logger.info(
+            f"offline_library: {media_id} falhou com {cand['source']} ({res.get('status')}), tentando a próxima fonte"
+        )
+        last_res = res
+    return last_res or {"status": "no_candidate", "media_id": media_id}
+
+
+async def _download_candidate(client: httpx.AsyncClient, job_item: dict, cand: dict) -> dict:
+    """Baixa, valida e registra um candidato. Devolve o status; o chamador decide se tenta outra fonte."""
+    media_id = job_item["media_id"]
+    media_type = job_item.get("media_type", "series")
+    title = job_item.get("title", "")
+    season = job_item.get("season")
+    episode = job_item.get("episode")
+    expected_runtime_min = job_item.get("runtime_min")
+    upload_torbox = bool(job_item.get("upload_torbox", True))
 
     cand_url = cand["url"]
     public_base = (getattr(settings, "PUBLIC_BASE_URL", None) or os.environ.get("PUBLIC_BASE_URL", "")).rstrip("/")

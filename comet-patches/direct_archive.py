@@ -61,6 +61,8 @@ PIECE_LENGTH = 512 * 1024
 MIN_BYTES = 20 * 1024 * 1024
 MAX_BYTES = 4 * 1024 * 1024 * 1024
 KEEPALIVE_DAYS = 18
+VERIFY_DAYS = 3  # testa se o arquivo do torrent arquivado ainda abre no CDN do TorBox
+VERIFY_MAX_FAILS = 2  # 404/410 seguidos antes de apagar e arquivar de novo
 SWEEP_INTERVAL_S = 3 * 3600
 FAIL_COOLDOWN_S = 2 * 3600
 MAX_PER_SWEEP = 50
@@ -1464,6 +1466,43 @@ def _get_tmdb_token() -> str:
         return os.environ.get("TMDB_READ_ACCESS_TOKEN", "")
 
 
+async def _check_playable(client: httpx.AsyncClient, tb_key: str, torrent_id) -> bool | None:
+    """True = o CDN entrega o arquivo; False = 404/410 (sumiu); None = erro passageiro, não conclui nada."""
+    try:
+        dl_resp = await client.get(
+            f"{TORBOX_API}/torrents/requestdl",
+            params={"token": tb_key, "torrent_id": torrent_id, "file_id": 0},
+            headers=_torbox_headers(tb_key),
+        )
+        dl_data = dl_resp.json().get("data")
+        dl_url = dl_data if isinstance(dl_data, str) else (dl_data.get("url") if isinstance(dl_data, dict) else None)
+        if not dl_url:
+            return None
+        r = await client.get(dl_url, headers={"Range": "bytes=0-1023"}, timeout=15.0, follow_redirects=True)
+        if r.status_code in (200, 206):
+            return True
+        if r.status_code in (404, 410):
+            return False
+        return None
+    except Exception as e:
+        logger.warning(f"direct_archive: erro ao testar o arquivo do torrent {torrent_id}: {e}")
+        return None
+
+
+async def _delete_torbox_torrent(client: httpx.AsyncClient, tb_key: str, torrent_id) -> bool:
+    try:
+        resp = await client.post(
+            f"{TORBOX_API}/torrents/controltorrent",
+            headers=_torbox_headers(tb_key),
+            json={"torrent_id": torrent_id, "operation": "delete"},
+            timeout=15.0,
+        )
+        return resp.status_code == 200 and bool((resp.json() or {}).get("success"))
+    except Exception as e:
+        logger.debug(f"direct_archive: falha ao apagar torrent {torrent_id}: {e}")
+        return False
+
+
 async def _keepalive_and_verify() -> None:
     tb_key = _torbox_key()
     if not tb_key or httpx is None:
@@ -1509,25 +1548,40 @@ async def _keepalive_and_verify() -> None:
                     state_changed = True
                     continue
 
-                last_keep = rec.get("last_keepalive_at", 0)
-                if now - last_keep >= KEEPALIVE_DAYS * 86400:
-                    tid = rec.get("torrent_id")
-                    if tid:
+                tid = rec.get("torrent_id")
+                keep_due = now - rec.get("last_keepalive_at", 0) >= KEEPALIVE_DAYS * 86400
+                verify_due = (
+                    int(rec.get("verify_fail_count") or 0) > 0
+                    or now - int(rec.get("last_verified_at") or 0) >= VERIFY_DAYS * 86400
+                )
+                if not tid or not (keep_due or verify_due):
+                    continue
+                playable = await _check_playable(client, tb_key, tid)
+                if playable is True:
+                    rec["last_verified_at"] = now
+                    rec.pop("verify_fail_count", None)
+                    if keep_due:
+                        rec["last_keepalive_at"] = now
+                        logger.info(f"direct_archive: keepalive renovado para {media_id} ({rec.get('title')})")
+                    state_changed = True
+                elif playable is False:
+                    fails = int(rec.get("verify_fail_count") or 0) + 1
+                    rec["verify_fail_count"] = fails
+                    state_changed = True
+                    if fails < VERIFY_MAX_FAILS:
+                        logger.warning(f"direct_archive: {media_id} ({h}) em cache mas o arquivo não abre (falha {fails})")
+                        continue
+                    logger.warning(
+                        f"direct_archive: {media_id} ({h}) quebrado no TorBox ({fails} falhas), apagando para arquivar de novo"
+                    )
+                    await _delete_torbox_torrent(client, tb_key, tid)
+                    episodes.pop(media_id, None)
+                    _FAIL_COOLDOWN.pop(media_id, None)
+                    if h:
                         try:
-                            dl_resp = await client.get(
-                                f"{TORBOX_API}/torrents/requestdl",
-                                params={"token": tb_key, "torrent_id": tid, "file_id": 0},
-                                headers=_torbox_headers(tb_key),
-                            )
-                            dl_data = dl_resp.json().get("data")
-                            dl_url = dl_data if isinstance(dl_data, str) else (dl_data.get("url") if isinstance(dl_data, dict) else None)
-                            if dl_url:
-                                await client.get(dl_url, headers={"Range": "bytes=0-1023"}, timeout=15.0)
-                                rec["last_keepalive_at"] = now
-                                state_changed = True
-                                logger.info(f"direct_archive: keepalive renovado para {media_id} ({rec.get('title')})")
-                        except Exception as e:
-                            logger.warning(f"direct_archive: erro no keepalive de {media_id}: {e}")
+                            await remove_hash_from_db(h)
+                        except Exception:
+                            pass
 
             if state_changed:
                 _save_state(state)

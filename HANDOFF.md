@@ -204,6 +204,12 @@ Mudanças de 09/11:
         - Corrigido o comentário do `include_router` em `comet/api/app.py`.
         - **Teste real ponta a ponta:** um vídeo de teste único de 16 MB subiu pelo túnel e foi apagado em seguida. O TorBox fez um único `GET Range: bytes=0-<fim>` (206) e concluiu em 23 s.
 
+### 21/11/2026 (`docs/tarefas/G.md`)
+29. **2 Broke Girls do 5x15 em diante baixado no A71** (29 eps, 7,7 GB no total da biblioteca). Cinco falharam na 1ª passada e revelaram dois problemas, corrigidos:
+    - **`offline_library.py`:** `_download_item` tenta até 3 fontes (`MAX_CANDIDATE_TRIES`). `pick_download_candidate(exclude=)` pula fontes já tentadas, comparando pelo hash de `/playback/<hash>/` (`candidate_key`). Antes, um timeout do TorBox (o `/playback` devolve o vídeo de aviso, que o `ffprobe` reprova) fazia o episódio ser pulado.
+    - **`direct_archive.py`:** o `checkcached` dizia "em cache" para o 6x18, mas o CDN dava 404. Agora `_keepalive_and_verify` também testa o arquivo (`_check_playable`: `requestdl` + `Range 0-1023`) a cada `VERIFY_DAYS=3`. Com 2 respostas 404/410 seguidas, apaga o torrent no TorBox e no banco, e a varredura arquiva de novo. Erro de rede não conta. Ao vivo: 43 de 44 abrem e o 6x18 ficou marcado com 1 falha; a 2ª vem no ciclo seguinte (3 h).
+    - 26 testes unitários OK (2 novos). `REGRESS OK` (54 pass, 1 warn). Patch regerado em LF.
+
 ---
 
 ## 5. Pendências e próximos passos
