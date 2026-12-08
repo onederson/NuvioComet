@@ -1879,6 +1879,84 @@ def t_nuvio(token: str, nuvio_token: str) -> tuple[str, str]:
     return "PASS", f"{len(a.get('catalogs', []))} fileiras, fundo limpo, {len(st)} fontes sem fix=1"
 
 
+def t_abas_fontes(token: str, nuvio_token: str, split_on: bool) -> tuple[str, str]:
+    """Abas por fonte no Nuvio: manifesto, atalhos na principal, cobertura nas abas e memória."""
+    if not nuvio_token:
+        return "WARN", "NUVIO_LINK_TOKEN não configurado"
+
+    def is_atalho(s: dict) -> bool:
+        return (s.get("name") or "").lstrip().startswith(("▶", "💎", "🎧", "📱", "☁"))
+
+    def norm_url(s: dict) -> str:
+        u = s.get("url") or ""
+        if token:
+            u = u.replace(f"/{token}/", "/T/")
+        if nuvio_token:
+            u = u.replace(f"/{nuvio_token}/", "/T/")
+        return u
+
+    MID = "tt0108778:3:7"
+    hdr = {"X-Forwarded-For": "192.168.3.29"}  # como a TV: todas as listas vêm da mesma montagem
+    with get_client(timeout=60.0) as client:
+        r_mf = client.get(f"/{nuvio_token}/fonte/torbox/manifest.json")
+        if r_mf.status_code != 200:
+            return "FAIL", f"manifesto torbox status {r_mf.status_code}"
+        mf = r_mf.json()
+        res = mf.get("resources") or []
+        if mf.get("name") != "TorBox" or not res or not isinstance(res[0], dict) or res[0].get("idPrefixes") != ["tt"]:
+            return "FAIL", f"manifesto torbox inválido: {mf.get('name')!r}"
+
+        r_inv = client.get("/tokeninvalido123/fonte/torbox/manifest.json")
+        if r_inv.status_code != 404:
+            return "FAIL", f"token inválido no manifesto retornou {r_inv.status_code}"
+
+        if not split_on:
+            return "WARN", "abas desligadas (STREAM_TABS_TOKENS sem o token do Nuvio)"
+
+        r_full = client.get(f"/{token}/stream/series/{MID}.json", headers=hdr)
+        if r_full.status_code != 200:
+            return "FAIL", f"full status {r_full.status_code}"
+        full = r_full.json().get("streams") or []
+
+        r_main = client.get(f"/{nuvio_token}/stream/series/{MID}.json", headers=hdr)
+        if r_main.status_code != 200:
+            return "FAIL", f"principal status {r_main.status_code}"
+        main = r_main.json().get("streams") or []
+
+        tabs = []
+        for aba in ("torbox", "realdebrid", "local", "fenixflix", "megaembed"):
+            r_tab = client.get(f"/{nuvio_token}/fonte/{aba}/stream/series/{MID}.json", headers=hdr)
+            if r_tab.status_code != 200:
+                return "FAIL", f"aba {aba} status {r_tab.status_code}"
+            tabs.extend(r_tab.json().get("streams") or [])
+
+        if any("_tab" in s for s in full + main + tabs):
+            return "FAIL", "marca interna _tab vazou"
+
+        if len(main) > 6 or not all(is_atalho(s) for s in main):
+            return "FAIL", "principal não está só com atalhos"
+
+        tab_urls = {norm_url(s) for s in tabs if s.get("url")}
+        full_urls = {norm_url(s) for s in full if not is_atalho(s) and s.get("url")}
+        faltam = full_urls - tab_urls
+        if faltam:
+            return "FAIL", f"{len(faltam)} fontes fora das abas"
+
+        r_m1 = client.get(f"/{nuvio_token}/stream/series/{MID}.json", headers=hdr)
+        if r_m1.status_code != 200:
+            return "FAIL", f"memória 1 status {r_m1.status_code}"
+        t0 = time.perf_counter()
+        r_m2 = client.get(f"/{nuvio_token}/stream/series/{MID}.json", headers=hdr)
+        elapsed = time.perf_counter() - t0
+        if r_m2.status_code != 200:
+            return "FAIL", f"memória 2 status {r_m2.status_code}"
+        ms = round(elapsed * 1000)
+        if elapsed > 0.25:
+            return "FAIL", f"memória lenta: {ms} ms"
+
+    return "PASS", f"{len(main)} atalhos, {len(tabs)} nas abas, memória {ms} ms"
+
+
 # =====================================================================
 # Runner Principal
 # =====================================================================
@@ -2007,6 +2085,7 @@ def main():
         ("fileiras_novas", lambda: t_fileiras_novas(token)),
         ("notas", lambda: t_notas(token)),
         ("nuvio", lambda: t_nuvio(token, nuvio_token)),
+        ("abas_fontes", lambda: t_abas_fontes(token, nuvio_token, bool(nuvio_token) and nuvio_token in (env.get("STREAM_TABS_TOKENS") or "").split(","))),
         ("extras", lambda: t_extras(token)),
         ("geracional", lambda: t_geracional(token)),
     ]

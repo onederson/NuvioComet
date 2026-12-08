@@ -37,7 +37,7 @@ Este é o documento de passagem: regras, estado verificado e próximos passos.
 | Peça | Onde | Observação |
 |---|---|---|
 | Galaxy A71 (root) | `192.168.3.44`, ADB `:5555` | Debian 13 em chroot `/data/debian` |
-| Comet (`g0ldyy/comet` @ `f56677f` + patch) | `/opt/comet` (chroot), porta 8000 | `comet-patches/ptbr-first.patch` = `git diff` de `/opt/comet` |
+| Comet (`g0ldyy/comet` @ `a3b75ec` = 2.59.0 + patch) | `/opt/comet` (chroot), porta 8000 | `comet-patches/ptbr-first.patch` = `git diff` de `/opt/comet` |
 | Caddy + DuckDNS | `/etc/caddy/Caddyfile` | 443 (casa), **7443** (casa + 4G), 8443 (StremThru) |
 | StremThru, Prowlarr, FlareSolverr | 8080, 9696, 8191 | debrid e indexadores |
 | Watchdog | `/data/comet/watchdog.sh` (= `scripts/watchdog.sh`) | religa serviços, memória, smoke por hora, healthchecks |
@@ -209,6 +209,31 @@ Mudanças de 09/11:
     - **`offline_library.py`:** `_download_item` tenta até 3 fontes (`MAX_CANDIDATE_TRIES`). `pick_download_candidate(exclude=)` pula fontes já tentadas, comparando pelo hash de `/playback/<hash>/` (`candidate_key`). Antes, um timeout do TorBox (o `/playback` devolve o vídeo de aviso, que o `ffprobe` reprova) fazia o episódio ser pulado.
     - **`direct_archive.py`:** o `checkcached` dizia "em cache" para o 6x18, mas o CDN dava 404. Agora `_keepalive_and_verify` também testa o arquivo (`_check_playable`: `requestdl` + `Range 0-1023`) a cada `VERIFY_DAYS=3`. Com 2 respostas 404/410 seguidas, apaga o torrent no TorBox e no banco, e a varredura arquiva de novo. Erro de rede não conta. Ao vivo: 43 de 44 abrem e o 6x18 ficou marcado com 1 falha; a 2ª vem no ciclo seguinte (3 h).
     - 26 testes unitários OK (2 novos). `REGRESS OK` (54 pass, 1 warn). Patch regerado em LF.
+
+### 04/12/2026 (`docs/tarefas/I.md`)
+30. **Comet 2.59.0** (`a3b75ec`, 30 commits do original):
+    - 5 conflitos resolvidos à mão;
+    - `delete_magnet` passou a usar `request("DELETE")`, porque o `HttpSession` novo não tem `.delete()`;
+    - 3 migrações do banco aplicadas;
+    - regressão igual à de antes (o `sorteio` já falhava).
+    - Backup em `/opt/comet/data/update_state_2590/` (código, diff e `comet.db.bak`). Para voltar: `sh /opt/comet/data/update_state_2590/upgrade_2590.sh rollback` e reinicie.
+31. **Abas por fonte no Nuvio** (`stream_tabs.py`):
+    - TorBox, Real-Debrid, FenixFlix, MegaEmbed e 💾 Local A71 são addons próprios em `/{token}/fonte/<aba>/manifest.json`, instalados na TV nessa ordem.
+    - Com o token em `STREAM_TABS_TOKENS`, o addon principal mostra só os atalhos (▶ 💎 🎧 📱 ☁️).
+32. **Lista de fontes mais rápida:**
+    - lista guardada na memória: título já aberto responde em 6–8 ms (antes 0,45–1 s);
+    - filtro `surely_other_episode` antes do parse do RTN: a consulta ao TorBox/RD caiu de ~7 s para ~3 s, com 0 diferenças em 9 séries;
+    - episódio nunca aberto: de ~15 s para ~10 s.
+33. **Segunda leva (tarde de 04/12, `docs/tarefas/I.md`):**
+    - a memória de fontes é a mesma para o link pessoal e o do Nuvio e vale 20 h;
+    - a madrugada também prepara Minha lista, Episódios novos e Dublado chegou;
+    - a busca responde quando só faltam as fontes lentas;
+    - o filtro de episódio também reconhece "3x07";
+    - MegaEmbed desligado (o site parou);
+    - o Comet roda com jemalloc (iniciado pelo `watchdog.sh`);
+    - o sorteio completa 10 itens;
+    - o ranking de podcasts fica salvo em disco (`data/podcasts_chart.json`);
+    - regressão: 55 pass, 1 warn.
 
 ---
 

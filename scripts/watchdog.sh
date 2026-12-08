@@ -36,53 +36,93 @@ set_oom() {
   fi
 }
 
+# Prioridade contra falta de memoria (oom_score_adj): -1000 = nunca matar.
+# So o AdGuard (DNS da casa), o Caddy e os vigias ficam intocaveis. Os servicos do Comet
+# PRECISAM poder morrer: com eles em -1000 o kernel, sem memoria, derrubava o system_server
+# e o A71 ficava preso na animacao de boot e reiniciava (23/11 e 26/11). O watchdog religa
+# em ate 30 s o que o kernel matar.
 protect() {
   set_oom $$ -1000
 
-  for p in $(pgrep -f '^/usr/local/bin/stremthru$') \
-           $(pgrep -f '^/opt/prowlarr/Prowlarr -nobrowser -data=/var/lib/prowlarr$') \
-           $(pgrep -f 'caddy run --config /etc/caddy/Caddyfile') \
+  for p in $(pgrep -f 'caddy run --config /etc/caddy/Caddyfile') \
            $(pgrep -f '/data/adguard/AdGuardHome/AdGuardHome') \
            $(pgrep -f '/data/adguard/watchdog.sh'); do
     set_oom "$p" -1000
   done
 
+  for p in $(pgrep -f '^/usr/local/bin/stremthru$'); do set_oom "$p" 300; done
+  for p in $(pgrep -f '^/opt/prowlarr/Prowlarr -nobrowser -data=/var/lib/prowlarr$'); do set_oom "$p" 600; done
+
   for p in $(pgrep -f 'python -m comet.main') \
            $(pgrep -f '/opt/comet/.venv') \
            $(pgrep -f 'multiprocessing.forkserver'); do
-    set_oom "$p" -1000
+    set_oom "$p" 500
     for child in $(pgrep -P "$p" 2>/dev/null); do
-      set_oom "$child" -1000
+      set_oom "$child" 500
       for gchild in $(pgrep -P "$child" 2>/dev/null); do
-        set_oom "$gchild" -1000
+        set_oom "$gchild" 500
       done
     done
   done
 
   for p in $(pgrep -f 'flaresolverr.py') \
            $(pgrep -f 'chromium'); do
-    set_oom "$p" 200
+    set_oom "$p" 900
     for child in $(pgrep -P "$p" 2>/dev/null); do
-      set_oom "$child" 200
+      set_oom "$child" 900
     done
   done
 }
 
 LAST_KILL=0
+LAST_SRV_KILL=0
 FREE_MEM_THRESHOLD=600
+# Abaixo disso o kernel ja esta em thrashing (kswapd a 90%): alivia matando servicos nossos
+SRV_MEM_THRESHOLD=450
+SRV_MEM_CRITICAL=300
+
+rss_mb() {
+  _t=0
+  for _p in $(pgrep -f "$1"); do
+    _v=$(awk '/^VmRSS:/ {print $2}' "/proc/$_p/status" 2>/dev/null)
+    [ -n "$_v" ] && _t=$((_t + _v))
+  done
+  echo $((_t / 1024))
+}
 
 free_mem() {
   avail_kb=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)
   [ -z "$avail_kb" ] && return
   avail_mb=$((avail_kb / 1024))
+  now=$(date +%s)
   if [ "$avail_mb" -lt "$FREE_MEM_THRESHOLD" ]; then
-    now=$(date +%s)
     if [ $((now - LAST_KILL)) -ge 300 ]; then
       log "memoria baixa (${avail_mb} MB), am kill-all"
       am kill-all
       LAST_KILL=$now
     fi
   fi
+  if [ "$avail_mb" -lt "$SRV_MEM_THRESHOLD" ] && [ $((now - LAST_SRV_KILL)) -ge 120 ]; then
+    LAST_SRV_KILL=$now
+    log "memoria critica (${avail_mb} MB): comet=$(rss_mb 'python -m comet.main')MB prowlarr=$(rss_mb Prowlarr)MB chromium=$(rss_mb chromium)MB, matando FlareSolverr"
+    pkill -9 -f 'flaresolverr.py' 2>/dev/null
+    pkill -9 -f chromium 2>/dev/null
+    if [ "$avail_mb" -lt "$SRV_MEM_CRITICAL" ]; then
+      log "memoria ainda critica (${avail_mb} MB): reiniciando o Comet"
+      pkill -9 -f 'python -m comet.main' 2>/dev/null
+    fi
+  fi
+}
+
+# Uma linha a cada 10 min para saber quem cresce ao longo do dia
+LAST_MEMLOG=0
+log_mem() {
+  now=$(date +%s)
+  [ $((now - LAST_MEMLOG)) -ge 600 ] || return
+  LAST_MEMLOG=$now
+  _av=$(awk '/MemAvailable:/ {print int($2/1024)}' /proc/meminfo)
+  _sw=$(awk '/SwapFree:/ {print int($2/1024)}' /proc/meminfo)
+  log "MEM livre=${_av}MB swaplivre=${_sw}MB comet=$(rss_mb 'python -m comet.main')MB prowlarr=$(rss_mb Prowlarr)MB stremthru=$(rss_mb '^/usr/local/bin/stremthru$')MB adguard=$(rss_mb AdGuardHome)MB chromium=$(rss_mb chromium)MB system_server=$(rss_mb system_server)MB"
 }
 
 check_flaresolverr_mem() {
@@ -107,7 +147,7 @@ check_flaresolverr_mem() {
 }
 
 start_comet() {
-  nohup /system/bin/sh "$BASE/chroot.sh" -c 'cd /opt/comet && exec /opt/comet/.venv/bin/python -m comet.main' \
+  nohup /system/bin/sh "$BASE/chroot.sh" -c 'cd /opt/comet && exec env PYTHONMALLOC=malloc LD_PRELOAD=libjemalloc.so.2 MALLOC_CONF=background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0,narenas:2 /opt/comet/.venv/bin/python -m comet.main' \
     >> "$OUT" 2>&1 < /dev/null &
   COMET_JUST_STARTED=1
   COMET_START_TIME=$(date +%s)
@@ -218,6 +258,7 @@ COMET_START_TIME=$(date +%s)
 while true; do
   protect
   free_mem
+  log_mem
   check_flaresolverr_mem
   if ! pgrep -f '^/usr/local/bin/stremthru$' > /dev/null; then
     log "StremThru nao esta rodando, iniciando"

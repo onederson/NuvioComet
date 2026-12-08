@@ -41,14 +41,16 @@ except ImportError:
     httpx = None  # type: ignore
 
 try:
-    from fastapi import APIRouter, HTTPException, Response
-    from fastapi.responses import FileResponse
+    from fastapi import APIRouter, HTTPException, Request, Response
+    from fastapi.responses import FileResponse, StreamingResponse
     router: APIRouter | None = APIRouter()
 except ImportError:
     APIRouter = None  # type: ignore
     HTTPException = None  # type: ignore
     Response = None  # type: ignore
     FileResponse = None  # type: ignore
+    StreamingResponse = None  # type: ignore
+    Request = None  # type: ignore
     router = None
 
 try:
@@ -659,11 +661,38 @@ def make_offline_path(
     return full_path, filename
 
 
+_REMOTE_UP: dict[str, tuple[float, bool]] = {}
+REMOTE_PROBE_TTL = 30.0
+
+
+def _remote_up(url: str) -> bool:
+    """O PC que guarda o arquivo está ligado? Conexão TCP de 0,6 s, resposta guardada 30 s."""
+    import socket
+    import urllib.parse as _up
+
+    p = _up.urlparse(url)
+    key = f"{p.hostname}:{p.port or 80}"
+    now = time.time()
+    hit = _REMOTE_UP.get(key)
+    if hit and now - hit[0] < REMOTE_PROBE_TTL:
+        return hit[1]
+    try:
+        with socket.create_connection((p.hostname, p.port or 80), timeout=0.6):
+            ok = True
+    except OSError:
+        ok = False
+    _REMOTE_UP[key] = (now, ok)
+    return ok
+
+
 def get_local_entry(media_id: str, index_path: str | None = None) -> dict | None:
     idx = _load_index(index_path)
     entry = idx.get("items", {}).get(media_id)
     if not entry or not isinstance(entry, dict):
         return None
+    # Arquivo guardado no PC (D:), servido pela rede de casa (scripts/dub_merge/serve_lan.py)
+    if entry.get("remote_url"):
+        return entry if _remote_up(entry["remote_url"]) else None
     path = entry.get("path")
     if not path or not os.path.isfile(path):
         return None
@@ -724,10 +753,14 @@ def build_local_stream(
 
     dubbed = bool(entry.get("dubbed", True))
     lang_tag = "🇧🇷 Dublado" if dubbed else "🎬 Original"
+    if entry.get("remote_url"):
+        where, how = "💾 No PC (D:)", "Toca pela rede de casa (PC precisa estar ligado)"
+    else:
+        where, how = "💾 Local no A71", "Toca direto do celular (sem buffering)"
 
     return {
         "name": f"▶ Assistir\n💾 {res}",
-        "description": f"💾 Local no A71 · {lang_tag} · {size_str}\nToca direto do celular (sem buffering)",
+        "description": f"{where} · {lang_tag} · {size_str}\n{how}",
         "url": url,
         "behaviorHints": {
             "notWebReady": False,
@@ -769,13 +802,47 @@ def has_enough_disk_space(path: str, min_free_gb: float = MIN_FREE_GB) -> tuple[
         return (True, 999.0)
 
 
+_PROXY_HEADERS = ("content-type", "content-length", "content-range", "accept-ranges")
+
+
+async def _proxy_remote(url: str, request) -> Any:
+    """Repassa o vídeo do PC para o player, mantendo Range (avançar/voltar)."""
+    fwd = {}
+    if request.headers.get("range"):
+        fwd["Range"] = request.headers["range"]
+    client = httpx.AsyncClient(timeout=httpx.Timeout(15.0, read=60.0))
+    method = "HEAD" if request.method == "HEAD" else "GET"
+    try:
+        upstream = await client.send(client.build_request(method, url, headers=fwd), stream=True)
+    except httpx.HTTPError:
+        await client.aclose()
+        raise HTTPException(status_code=502, detail="PC com os vídeos não respondeu")
+    headers = {k: v for k, v in upstream.headers.items() if k.lower() in _PROXY_HEADERS}
+
+    async def body():
+        try:
+            async for chunk in upstream.aiter_raw(1 << 20):
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    if method == "HEAD":
+        await upstream.aclose()
+        await client.aclose()
+        return Response(status_code=upstream.status_code, headers=headers)
+    return StreamingResponse(body(), status_code=upstream.status_code, headers=headers)
+
+
 # Rota FastAPI
 if router is not None:
     @router.api_route("/offline/{token}/{media_id}/{filename}", methods=["GET", "HEAD"], tags=["Offline"])
-    async def stream_offline_file(token: str, media_id: str, filename: str):
+    async def stream_offline_file(token: str, media_id: str, filename: str, request: Request):
         if not _is_valid_token(token):
             raise HTTPException(status_code=403, detail="Acesso negado: token inválido")
         entry = get_local_entry(media_id)
+        if entry and entry.get("remote_url"):
+            return await _proxy_remote(entry["remote_url"], request)
         if not entry or not os.path.isfile(entry.get("path", "")):
             raise HTTPException(status_code=404, detail="Arquivo offline não encontrado")
         filepath = entry["path"]

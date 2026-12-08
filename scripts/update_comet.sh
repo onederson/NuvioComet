@@ -50,7 +50,7 @@ case "${1:-check}" in
     fi
     if ! cmp -s pyproject.toml "$STATE/pyproject.old"; then
       echo "pyproject mudou: atualizando dependências"
-      if ! timeout 280 .venv/bin/python -m pip install -q -e . ; then
+      if ! timeout 280 /root/.local/bin/uv pip install -q --python .venv/bin/python -e . ; then
         echo "falha nas dependências"; restore_state; exit 6
       fi
     fi

@@ -1,8 +1,8 @@
 diff --git a/comet/api/app.py b/comet/api/app.py
-index f7832d1..5d46f5c 100644
+index cc455bd..abddb15 100644
 --- a/comet/api/app.py
 +++ b/comet/api/app.py
-@@ -10,7 +10,9 @@ from starlette.requests import Request
+@@ -9,7 +9,9 @@ from starlette.requests import Request
  
  from comet.api.endpoints import (
      admin,
@@ -12,7 +12,7 @@ index f7832d1..5d46f5c 100644
      chilllink,
      cometnet,
      cometnet_ui,
-@@ -18,8 +20,11 @@ from comet.api.endpoints import (
+@@ -17,8 +19,11 @@ from comet.api.endpoints import (
      debrid_sync,
      kodi,
      manifest,
@@ -109,8 +109,8 @@ index f7832d1..5d46f5c 100644
 +
          # Start indexer manager
          indexer_manager_task = asyncio.create_task(indexer_manager.run())
-         cleanup.push_async_callback(indexer_manager.close)
-@@ -253,6 +330,26 @@ app.add_middleware(
+         cleanup.push_async_callback(_cancel_task, indexer_manager_task)
+@@ -252,6 +329,26 @@ app.add_middleware(
  
  app.include_router(base.router)
  app.include_router(config.router)
@@ -137,7 +137,7 @@ index f7832d1..5d46f5c 100644
  app.include_router(admin.router)
  app.include_router(cometnet.router)
  app.include_router(cometnet_ui.router)
-@@ -270,6 +367,10 @@ stremio_routers = (
+@@ -269,6 +366,10 @@ stremio_routers = (
      streams_router.streams,
      torznab.router,
      chilllink.router,
@@ -2138,15 +2138,16 @@ index 0000000..e2626b4
 +"""
 +    return HTMLResponse(content=content, status_code=200)
 diff --git a/comet/api/endpoints/stream.py b/comet/api/endpoints/stream.py
-index 94f56ae..549333c 100644
+index d7d8f62..97dd3fa 100644
 --- a/comet/api/endpoints/stream.py
 +++ b/comet/api/endpoints/stream.py
-@@ -1,13 +1,33 @@
+@@ -1,14 +1,34 @@
 +import asyncio
 +import datetime
 +import time
 +import re
  from collections import defaultdict
+ from functools import lru_cache
  from urllib.parse import quote
  
  from fastapi import APIRouter, BackgroundTasks, Request
@@ -2174,10 +2175,10 @@ index 94f56ae..549333c 100644
 +from comet.services.filtering import is_cam_release
 +from comet.services.subtitles import remember_pt_filename
 +from comet.core.models import database, settings
- from comet.services.trackers import trackers
+ from comet.services.trackers import normalize_trackers, trackers
  from comet.utils.cache import CachePolicies, cached_json_response
  from comet.utils.formatting import (
-@@ -16,6 +36,7 @@ from comet.utils.formatting import (
+@@ -17,6 +37,7 @@ from comet.utils.formatting import (
      get_formatted_components,
      get_formatted_components_plain,
  )
@@ -2185,7 +2186,7 @@ index 94f56ae..549333c 100644
  from comet.utils.network import get_client_ip
  
  streams = APIRouter()
-@@ -33,6 +54,19 @@ RESOLUTION_TO_DIMENSIONS = {
+@@ -34,6 +55,19 @@ RESOLUTION_TO_DIMENSIONS = {
      "240P": (240, 320),
  }
  
@@ -2203,9 +2204,9 @@ index 94f56ae..549333c 100644
 +}
 +
  
- def _first_meta_value(value):
-     if isinstance(value, list):
-@@ -68,6 +102,883 @@ def _build_kodi_meta(parsed, formatted_components: dict):
+ @lru_cache(maxsize=1024)
+ def _tracker_sources(candidates: tuple[str, ...]) -> tuple[str, ...]:
+@@ -78,6 +112,889 @@ def _build_kodi_meta(parsed, formatted_components: dict):
      }
  
  
@@ -2624,6 +2625,11 @@ index 94f56ae..549333c 100644
 +_MULTI_AUDIO_RE = re.compile(r"multi[\s._-]*audio|\bmulti\b(?![\s._-]*sub)|dual[\s._-]*audio|\bdual\b", re.IGNORECASE)
 +_MULTI_STRONG_RE = re.compile(r"multi[\s._-]*audio|\bmulti\b(?![\s._-]*sub)", re.IGNORECASE)
 +# abertura/encerramento sem créditos, trailer, prévia: não são o episódio
++# "Dual"/"Multi" de lançamento latino (espanhol): não vale sondar atrás de PT-BR.
++_LATAM_RE = re.compile(r"(?<![a-z])(?:lat|latino|latam|castellano|castilian)(?![a-z])", re.IGNORECASE)
++_PT_MARK_RE = re.compile(r"(?<![a-z])(?:pt|br|ptbr|pt-br|portugu\w*|dublado|dub|nacional)(?![a-z])", re.IGNORECASE)
++
++
 +_EXTRA_RE = re.compile(r"\bNC(?:OP|ED)\b|\bcreditless\b|\btrailer\b|\bpreview\b|\bPV\s?\d*\b", re.IGNORECASE)
 +
 +_REMOTE_MAX_MBPS = float(getattr(settings, "REMOTE_MAX_MBPS", 12) or 12)  # teto do ▶ Assistir fora de casa
@@ -3032,6 +3038,7 @@ index 94f56ae..549333c 100644
 +            and not c["_info"].get("is_cam")
 +            and c["_info"].get("has_pt") is None
 +            and _MULTI_AUDIO_RE.search(_raw(c))
++            and not (_LATAM_RE.search(_raw(c)) and not _PT_MARK_RE.search(_raw(c)))
 +            and not _cut_minutes(c["_info"])
 +        ]
 +        multi.sort(key=lambda c: (
@@ -3089,7 +3096,7 @@ index 94f56ae..549333c 100644
  def _stream_notice_name(kodi: bool, emoji_name: str, plain_name: str):
      return plain_name if kodi else emoji_name
  
-@@ -125,6 +1036,37 @@ def _encode_playback_scope(value: int | None) -> str:
+@@ -135,6 +1052,37 @@ def _encode_playback_scope(value: int | None) -> str:
      return str(value) if value is not None else "n"
  
  
@@ -3127,7 +3134,7 @@ index 94f56ae..549333c 100644
  def _select_info_hashes_by_resolution(
      ranked_info_hashes,
      torrents: dict,
-@@ -132,6 +1074,8 @@ def _select_info_hashes_by_resolution(
+@@ -142,6 +1090,8 @@ def _select_info_hashes_by_resolution(
      max_results: int,
      cached_only: bool,
      prioritize_cached: bool,
@@ -3136,7 +3143,7 @@ index 94f56ae..549333c 100644
  ):
      if max_results <= 0:
          return None
-@@ -153,27 +1097,75 @@ def _select_info_hashes_by_resolution(
+@@ -163,43 +1113,79 @@ def _select_info_hashes_by_resolution(
              for info_hash in ranked_info_hashes
          }
  
@@ -3227,7 +3234,24 @@ index 94f56ae..549333c 100644
      return selected_info_hashes
  
  
-@@ -198,6 +1190,67 @@ async def stream(
+-@streams.get(
+-    "/stream/{media_type}/{media_id}.json",
+-    tags=["Stremio"],
+-    summary="Stream Provider",
+-    description="Returns a list of streams for the specified media.",
+-)
+-@streams.get(
+-    "/{b64config}/stream/{media_type}/{media_id}.json",
+-    tags=["Stremio"],
+-    summary="Stream Provider",
+-    description="Returns a list of streams for the specified media with existing configuration.",
+-)
+-async def stream(
++async def _stream_build(
+     request: Request,
+     media_type: str,
+     media_id: str,
+@@ -208,6 +1194,67 @@ async def stream(
      chilllink: bool = False,
      kodi: bool = False,
  ):
@@ -3295,7 +3319,7 @@ index 94f56ae..549333c 100644
      if media_type not in ["movie", "series"]:
          return _build_stream_response(request, {"streams": []}, is_empty=True)
  
-@@ -231,7 +1284,25 @@ async def stream(
+@@ -241,7 +1288,25 @@ async def stream(
      stream_cache_state = "unknown"
      stream_client = "kodi" if kodi else ("chilllink" if chilllink else "stremio")
  
@@ -3321,7 +3345,7 @@ index 94f56ae..549333c 100644
          result_count = len(content.get("streams", ()))
          metrics.observe_stream(
              media_type,
-@@ -240,309 +1311,944 @@ async def stream(
+@@ -250,311 +1315,1005 @@ async def stream(
              "empty" if is_empty else "success",
              result_count,
          )
@@ -3694,8 +3718,13 @@ index 94f56ae..549333c 100644
 +            prioritize_cached=bool(debrid_entries and not sort_mixed),
 +            ptbr_first=bool(settings.PTBR_FIRST),
 +            demote_cam=bool(settings.DEMOTE_CAM),
++        )
++        ranked_info_hashes = (
++            selected_info_hashes
++            if selected_info_hashes is not None
++            else candidate_info_hashes
          )
--
+ 
 -    result_season = _encode_playback_scope(search_season)
 -    result_episode = _encode_playback_scope(search_episode)
 -    quoted_media_only_id = quote(media_only_id, safe="")
@@ -3731,8 +3760,46 @@ index 94f56ae..549333c 100644
 -                    ),
 -                    "url": f"{playback_base_url}/debrid-sync/{entry_index}",
 -                }
--            )
--
++        added_hashes = set()
++        p2p_fallback_hashes = set()
++
++        for rank_idx, info_hash in enumerate(ranked_info_hashes):
++            torrent = torrents[info_hash]
++            rtn_data = torrent["parsed"]
++            is_pt = "pt" in (getattr(rtn_data, "languages", None) or ())
++            if is_pt:
++                remember_pt_filename(rtn_data.raw_title)
++            is_cam = bool(settings.DEMOTE_CAM and is_cam_release(rtn_data))
++            res_rank = _PTBR_RESOLUTION_ORDER.get(
++                str(getattr(rtn_data, "resolution", "")).lower(), 8
++            )
++            # Sem seeders conhecidos (ex.: hashes do StremThru) o RD costuma
++            # responder "Invalid Magnet": esses vao para o fim do bloco PT-BR.
++            seed_key = -torrent["seeders"] if torrent["seeders"] else 1
++            torrent_title = torrent["title"]
++            torrent_size = torrent["size"]
++            formatted_components = format_components(
++                rtn_data,
++                torrent_title,
++                torrent["seeders"],
++                torrent_size,
++                torrent["tracker"],
++                config["resultFormat"],
+             )
++            formatted_title = format_title_fn(formatted_components)
++            kodi_meta = _build_kodi_meta(rtn_data, formatted_components) if kodi else None
++            info_hash_cache_status = service_cache_status.get(info_hash)
++            quoted_torrent_title = quote(torrent_title)
++
++            chosen_spec = None
++            chosen_is_cached = False
++
++            specs_by_svc = {
++                svc: (idx, svc, ext)
++                for idx, svc, ext in debrid_stream_specs
++                if svc not in debrid_errors
++            }
+ 
 -    selected_info_hashes = _select_info_hashes_by_resolution(
 -        ranked_info_hashes=search_result.ranked_info_hashes,
 -        torrents=torrents,
@@ -3748,111 +3815,6 @@ index 94f56ae..549333c 100644
 -        if selected_info_hashes is not None
 -        else search_result.ranked_info_hashes
 -    )
--
--    added_hashes = set()
--
--    for info_hash in ranked_info_hashes:
--        torrent = torrents[info_hash]
--        rtn_data = torrent["parsed"]
--        torrent_title = torrent["title"]
--        torrent_size = torrent["size"]
--        formatted_components = format_components(
--            rtn_data,
--            torrent_title,
--            torrent["seeders"],
--            torrent_size,
--            torrent["tracker"],
--            config["resultFormat"],
-+        ranked_info_hashes = (
-+            selected_info_hashes
-+            if selected_info_hashes is not None
-+            else candidate_info_hashes
-         )
--        formatted_title = format_title_fn(formatted_components)
--        kodi_meta = _build_kodi_meta(rtn_data, formatted_components) if kodi else None
--        info_hash_cache_status = service_cache_status.get(info_hash)
--        quoted_torrent_title = quote(torrent_title)
- 
--        for entry_index, service, debrid_extension in debrid_stream_specs:
--            if service in debrid_errors:
--                continue
--
--            is_cached = (
--                info_hash_cache_status.get(service, False)
--                if info_hash_cache_status
--                else False
-+        added_hashes = set()
-+        p2p_fallback_hashes = set()
-+
-+        for rank_idx, info_hash in enumerate(ranked_info_hashes):
-+            torrent = torrents[info_hash]
-+            rtn_data = torrent["parsed"]
-+            is_pt = "pt" in (getattr(rtn_data, "languages", None) or ())
-+            if is_pt:
-+                remember_pt_filename(rtn_data.raw_title)
-+            is_cam = bool(settings.DEMOTE_CAM and is_cam_release(rtn_data))
-+            res_rank = _PTBR_RESOLUTION_ORDER.get(
-+                str(getattr(rtn_data, "resolution", "")).lower(), 8
-             )
--
--            if config["cachedOnly"] and not is_cached:
--                continue
--
--            if deduplicate_streams and info_hash in added_hashes and is_cached:
--                continue
--
--            behavior_hints = {
--                "bingeGroup": f"comet|{service}|{info_hash}",
--                "filename": rtn_data.raw_title,
--            }
--            if torrent_size is not None:
--                behavior_hints["videoSize"] = torrent_size
--            if kodi_meta is not None:
--                behavior_hints["cometKodiMetaV1"] = kodi_meta
--
--            stream_name = _build_stream_name(
--                kodi,
--                debrid_extension,
--                rtn_data.resolution,
--                icon="⚡" if is_cached else "⬇️",
--                formatted_components=formatted_components,
--                seeders=torrent["seeders"],
--                status="C" if is_cached else "U",
-+            # Sem seeders conhecidos (ex.: hashes do StremThru) o RD costuma
-+            # responder "Invalid Magnet": esses vao para o fim do bloco PT-BR.
-+            seed_key = -torrent["seeders"] if torrent["seeders"] else 1
-+            torrent_title = torrent["title"]
-+            torrent_size = torrent["size"]
-+            formatted_components = format_components(
-+                rtn_data,
-+                torrent_title,
-+                torrent["seeders"],
-+                torrent_size,
-+                torrent["tracker"],
-+                config["resultFormat"],
-             )
--
--            the_stream = {
--                "name": stream_name,
--                "description": formatted_title,
--                "behaviorHints": behavior_hints,
-+            formatted_title = format_title_fn(formatted_components)
-+            kodi_meta = _build_kodi_meta(rtn_data, formatted_components) if kodi else None
-+            info_hash_cache_status = service_cache_status.get(info_hash)
-+            quoted_torrent_title = quote(torrent_title)
-+
-+            chosen_spec = None
-+            chosen_is_cached = False
-+
-+            specs_by_svc = {
-+                svc: (idx, svc, ext)
-+                for idx, svc, ext in debrid_stream_specs
-+                if svc not in debrid_errors
-             }
- 
--            if chilllink:
--                the_stream["_chilllink"] = format_chilllink(
--                    formatted_components, is_cached
 +            # 1-2. Em cache (⚡), na ordem de preferência: TorBox primeiro (medido em 02/11/2026: começa em
 +            # 0,5 s e entrega 130+ Mbit/s; o RD bloqueia muito dublado com 451 na hora do play).
 +            # Fora de casa (4G) o RD fica de fora: ele só aceita 1 IP por vez por conta.
@@ -3865,7 +3827,7 @@ index 94f56ae..549333c 100644
 +                    bool(info_hash_cache_status.get(_svc, False))
 +                    if info_hash_cache_status
 +                    else False
-                 )
++                )
 +                if is_cached and not is_blocked:
 +                    chosen_spec = spec
 +                    chosen_is_cached = True
@@ -3979,9 +3941,11 @@ index 94f56ae..549333c 100644
 +                    if torrent.get("fileIndex") is not None:
 +                        the_stream["fileIdx"] = torrent["fileIndex"]
 +
-+                    sources = torrent.get("sources") or trackers
-+                    if sources:
-+                        the_stream["sources"] = sources
++                    # Fontes explícitas substituem a busca DHT padrão do servidor de streaming.
++                    the_stream["sources"] = [
++                        f"dht:{info_hash}",
++                        *_tracker_sources(tuple(torrent.get("sources") or trackers)),
++                    ]
 +
 +                    p2p_fallback_hashes.add(info_hash)
 +                    added_hashes.add(info_hash)
@@ -4003,15 +3967,25 @@ index 94f56ae..549333c 100644
 +                entry_index, service, debrid_extension = chosen_spec
 +                is_cached = chosen_is_cached
  
--            file_index = torrent.get("fileIndex")
--            file_index_str = (
--                str(file_index) if is_cached and file_index is not None else "n"
--            )
--            the_stream["url"] = (
--                f"{playback_base_url}/playback/{info_hash}/{entry_index}/{file_index_str}/{result_season}/{result_episode}"
--                f"?torrent_name={quoted_torrent_title}&name={quoted_title}"
--                f"&media_id={quoted_media_only_id}&media_type={media_type}"
--            )
+-    added_hashes = set()
+-
+-    for info_hash in ranked_info_hashes:
+-        torrent = torrents[info_hash]
+-        rtn_data = torrent["parsed"]
+-        torrent_title = torrent["title"]
+-        torrent_size = torrent["size"]
+-        formatted_components = format_components(
+-            rtn_data,
+-            torrent_title,
+-            torrent["seeders"],
+-            torrent_size,
+-            torrent["tracker"],
+-            config["resultFormat"],
+-        )
+-        formatted_title = format_title_fn(formatted_components)
+-        kodi_meta = _build_kodi_meta(rtn_data, formatted_components) if kodi else None
+-        info_hash_cache_status = service_cache_status.get(info_hash)
+-        quoted_torrent_title = quote(torrent_title)
 +                behavior_hints = {
 +                    "bingeGroup": f"comet|{service}|{info_hash}",
 +                    "filename": rtn_data.raw_title,
@@ -4088,13 +4062,16 @@ index 94f56ae..549333c 100644
 +                    f"&ep_key={quoted_ep_key}"
 +                )
  
--            if is_cached:
-                 added_hashes.add(info_hash)
+-        for entry_index, service, debrid_extension in debrid_stream_specs:
+-            if service in debrid_errors:
+-                continue
++                added_hashes.add(info_hash)
  
--            if sort_mixed or is_cached:
--                cached_results.append(the_stream)
--            else:
--                non_cached_results.append(the_stream)
+-            is_cached = (
+-                info_hash_cache_status.get(service, False)
+-                if info_hash_cache_status
+-                else False
+-            )
 +                stream_entry = (
 +                    the_stream,
 +                    is_pt,
@@ -4165,15 +4142,33 @@ index 94f56ae..549333c 100644
 +                        f"🎦 Gravação de cinema: marca d'água e qualidade ruim\n"
 +                        f"{the_stream['description']}"
 +                    )
- 
--        if enable_torrent:
--            if deduplicate_streams and info_hash in added_hashes:
--                continue
++
 +                if chilllink:
 +                    the_stream["_chilllink"] = format_chilllink(formatted_components, False)
++
++                if torrent.get("fileIndex") is not None:
++                    the_stream["fileIdx"] = torrent["fileIndex"]
++
++                # Fontes explícitas substituem a busca DHT padrão do servidor de streaming.
++                the_stream["sources"] = [
++                    f"dht:{info_hash}",
++                    *_tracker_sources(tuple(torrent.get("sources") or trackers)),
++                ]
+ 
+-            if config["cachedOnly"] and not is_cached:
+-                continue
++                cached_results.append(
++                    (the_stream, is_pt, res_rank, 1, rank_idx, seed_key, is_cam)
++                )
+ 
+-            if deduplicate_streams and info_hash in added_hashes and is_cached:
+-                continue
++        ordered_entries = (
++            cached_results if sort_mixed else cached_results + non_cached_results
++        )
  
 -            behavior_hints = {
--                "bingeGroup": f"comet|torrent|{info_hash}",
+-                "bingeGroup": f"comet|{service}|{info_hash}",
 -                "filename": rtn_data.raw_title,
 -            }
 -            if torrent_size is not None:
@@ -4183,41 +4178,12 @@ index 94f56ae..549333c 100644
 -
 -            stream_name = _build_stream_name(
 -                kodi,
--                torrent_service,
+-                debrid_extension,
 -                rtn_data.resolution,
--                icon="🧲",
+-                icon="⚡" if is_cached else "⬇️",
 -                formatted_components=formatted_components,
 -                seeders=torrent["seeders"],
--                status="P2P",
--            )
-+                if torrent.get("fileIndex") is not None:
-+                    the_stream["fileIdx"] = torrent["fileIndex"]
- 
--            the_stream = {
--                "name": stream_name,
--                "description": formatted_title,
--                "behaviorHints": behavior_hints,
--                "infoHash": info_hash,
--            }
-+                sources = torrent.get("sources") or trackers
-+                if sources:
-+                    the_stream["sources"] = sources
- 
--            if chilllink:
--                the_stream["_chilllink"] = format_chilllink(formatted_components, False)
-+                cached_results.append(
-+                    (the_stream, is_pt, res_rank, 1, rank_idx, seed_key, is_cam)
-+                )
- 
--            if torrent.get("fileIndex") is not None:
--                the_stream["fileIdx"] = torrent["fileIndex"]
-+        ordered_entries = (
-+            cached_results if sort_mixed else cached_results + non_cached_results
-+        )
- 
--            sources = torrent.get("sources") or trackers
--            if sources:
--                the_stream["sources"] = sources
+-                status="C" if is_cached else "U",
 +        if getattr(settings, "AUDIO_PROBE", True):
 +            try:
 +                from comet.services.audio_probe import get_probe_results_batch, format_audio_langs
@@ -4345,9 +4311,13 @@ index 94f56ae..549333c 100644
 +                + direct_pt
 +                + [entry[0] for entry in ordered_entries]
 +                + direct_other
-+            )
+             )
  
--            cached_results.append(the_stream)
+-            the_stream = {
+-                "name": stream_name,
+-                "description": formatted_title,
+-                "behaviorHints": behavior_hints,
+-            }
 +        all_blocked = set()
 +        for b_set in blocked_by_service.values():
 +            all_blocked.update(b_set)
@@ -4384,10 +4354,9 @@ index 94f56ae..549333c 100644
 +                is_episode=(media_type == "series"), media_key=media_id, ep_runtime=_ep_rt,
 +            )
  
--    if sort_mixed:
--        final_streams = cached_results
--    else:
--        final_streams = cached_results + non_cached_results
+-            if chilllink:
+-                the_stream["_chilllink"] = format_chilllink(
+-                    formatted_components, is_cached
 +        if chosen_assistir and chosen_assistir.get("_info"):
 +            c_info = chosen_assistir["_info"]
 +            if c_info.get("kind") == "rd" and c_info.get("cached"):
@@ -4407,7 +4376,16 @@ index 94f56ae..549333c 100644
 +                    media_type,
 +                    get_client_ip(request),
 +                    next_pt_candidates,
-+                )
+                 )
+-
+-            file_index = torrent.get("fileIndex")
+-            file_index_str = (
+-                str(file_index) if is_cached and file_index is not None else "n"
+-            )
+-            the_stream["url"] = (
+-                f"{playback_base_url}/playback/{info_hash}/{entry_index}/{file_index_str}/{result_season}/{result_episode}"
+-                f"?torrent_name={quoted_torrent_title}&name={quoted_title}"
+-                f"&media_id={quoted_media_only_id}&media_type={media_type}"
 +        elif next_pt_candidates:
 +            first_c = next_pt_candidates[0]
 +            _spawn_preresolve(
@@ -4426,9 +4404,15 @@ index 94f56ae..549333c 100644
 +                media_type,
 +                get_client_ip(request),
 +                next_pt_candidates[1:],
-+            )
+             )
  
--    has_results = len(final_streams) > 0
+-            if is_cached:
+-                added_hashes.add(info_hash)
+-
+-            if sort_mixed or is_cached:
+-                cached_results.append(the_stream)
+-            else:
+-                non_cached_results.append(the_stream)
 +        for s in final_streams:
 +            s.pop("_info", None)
 +            s.pop("_is_pt", None)
@@ -4506,10 +4490,9 @@ index 94f56ae..549333c 100644
 +
 +        has_results = len(final_streams) > 0
  
--    return _stream_response(
--        {"streams": final_streams},
--        is_empty=not has_results,
--    )
+-        if enable_torrent:
+-            if deduplicate_streams and info_hash in added_hashes:
+-                continue
 +        return _stream_response(
 +            {"streams": final_streams},
 +            is_empty=not has_results,
@@ -4519,6 +4502,105 @@ index 94f56ae..549333c 100644
 +            logger.warning(f"💾 pós-processamento online falhou ({type(_online_err).__name__}), servindo local: {clean_id}")
 +            return _stream_response({"streams": []}, is_empty=True)
 +        raise
+ 
+-            behavior_hints = {
+-                "bingeGroup": f"comet|torrent|{info_hash}",
+-                "filename": rtn_data.raw_title,
+-            }
+-            if torrent_size is not None:
+-                behavior_hints["videoSize"] = torrent_size
+-            if kodi_meta is not None:
+-                behavior_hints["cometKodiMetaV1"] = kodi_meta
+-
+-            stream_name = _build_stream_name(
+-                kodi,
+-                torrent_service,
+-                rtn_data.resolution,
+-                icon="🧲",
+-                formatted_components=formatted_components,
+-                seeders=torrent["seeders"],
+-                status="P2P",
+-            )
+ 
+-            the_stream = {
+-                "name": stream_name,
+-                "description": formatted_title,
+-                "behaviorHints": behavior_hints,
+-                "infoHash": info_hash,
+-            }
++@streams.get(
++    "/stream/{media_type}/{media_id}.json",
++    tags=["Stremio"],
++    summary="Stream Provider",
++    description="Returns a list of streams for the specified media.",
++)
++@streams.get(
++    "/{b64config}/stream/{media_type}/{media_id}.json",
++    tags=["Stremio"],
++    summary="Stream Provider",
++    description="Returns a list of streams for the specified media with existing configuration.",
++)
++async def stream(
++    request: Request,
++    media_type: str,
++    media_id: str,
++    background_tasks: BackgroundTasks,
++    b64config: str | None = None,
++    chilllink: bool = False,
++    kodi: bool = False,
++):
++    # Lista guardada na memória e abas por fonte: comet/services/stream_tabs.py
++    from comet.services.stream_tabs import serve_stream
+ 
+-            if chilllink:
+-                the_stream["_chilllink"] = format_chilllink(formatted_components, False)
++    return await serve_stream(
++        _stream_build, request, media_type, media_id, background_tasks,
++        b64config, chilllink, kodi,
++    )
+ 
+-            if torrent.get("fileIndex") is not None:
+-                the_stream["fileIdx"] = torrent["fileIndex"]
+ 
+-            # Explicit sources replace the streaming server's default DHT lookup.
+-            the_stream["sources"] = [
+-                f"dht:{info_hash}",
+-                *_tracker_sources(tuple(torrent["sources"] or trackers)),
+-            ]
++@streams.get("/{b64config}/fonte/{tab}/manifest.json", include_in_schema=False)
++async def stream_tab_manifest(b64config: str, tab: str):
++    from comet.services.stream_tabs import tab_manifest_response
+ 
+-            cached_results.append(the_stream)
++    return tab_manifest_response(b64config, tab)
+ 
+-    if sort_mixed:
+-        final_streams = cached_results
+-    else:
+-        final_streams = cached_results + non_cached_results
+ 
+-    has_results = len(final_streams) > 0
++@streams.get(
++    "/{b64config}/fonte/{tab}/stream/{media_type}/{media_id}.json",
++    include_in_schema=False,
++)
++async def stream_tab(
++    request: Request,
++    b64config: str,
++    tab: str,
++    media_type: str,
++    media_id: str,
++    background_tasks: BackgroundTasks,
++):
++    from comet.services.stream_tabs import serve_stream, tab_slug
+ 
+-    return _stream_response(
+-        {"streams": final_streams},
+-        is_empty=not has_results,
++    return await serve_stream(
++        _stream_build, request, media_type, media_id, background_tasks,
++        b64config, False, False, tab=tab_slug(tab),
+     )
 +
 +
 +@streams.get("/{b64config}/kids/bedtime.mp4", include_in_schema=False)
@@ -5478,10 +5560,10 @@ index 88b8606..a66f209 100644
 +    except Exception:
 +        pass
 diff --git a/comet/core/models.py b/comet/core/models.py
-index 835a975..6cde574 100644
+index f436fec..60a2a41 100644
 --- a/comet/core/models.py
 +++ b/comet/core/models.py
-@@ -60,6 +60,8 @@ _SCRAPER_MODE_FIELDS = (
+@@ -55,6 +55,8 @@ _SCRAPER_MODE_FIELDS = (
      "SCRAPE_TORBOX",
      "SCRAPE_TORRENTSDB",
      "SCRAPE_PEERFLIX",
@@ -5490,7 +5572,7 @@ index 835a975..6cde574 100644
  )
  _POSITIVE_WORK_COUNT_FIELDS = (
      "EXECUTOR_MAX_WORKERS",
-@@ -248,6 +250,17 @@ class AppSettings(ServerSettings):
+@@ -216,6 +218,17 @@ class AppSettings(ServerSettings):
      TORBOX_API_KEY: str | None = None
      SCRAPE_TORRENTSDB: bool | str = False
      SCRAPE_PEERFLIX: bool | str = False
@@ -5508,7 +5590,7 @@ index 835a975..6cde574 100644
      CUSTOM_HEADER_HTML: str | None = None
      PROXY_DEBRID_STREAM: bool | None = False
      PROXY_DEBRID_STREAM_PASSWORD: str | None = Field(default_factory=_generate_secret)
-@@ -268,6 +281,11 @@ class AppSettings(ServerSettings):
+@@ -237,6 +250,13 @@ class AppSettings(ServerSettings):
      )
      TORRENT_DISABLED_STREAM_URL: str | None = "https://comet.feels.legal"
      PUBLIC_BASE_URL: str | None = None
@@ -5516,11 +5598,13 @@ index 835a975..6cde574 100644
 +    PERSONAL_LINK_CONFIG: str | None = None
 +    KIDS_LINK_TOKEN: str | None = None
 +    NUVIO_LINK_TOKEN: str | None = None
++    # Tokens cujo addon principal mostra só os atalhos (as fontes ficam nas abas /fonte/<aba>)
++    STREAM_TABS_TOKENS: str | None = None
 +    GUEST_LINK_TOKEN: str | None = None  # perfil de convidado: tudo menos as fileiras pessoais
      REMOVE_ADULT_CONTENT: bool | None = False
      BACKGROUND_SCRAPER_ENABLED: bool | None = False
      BACKGROUND_SCRAPER_CONCURRENT_WORKERS: int | None = 1
-@@ -317,6 +335,57 @@ class AppSettings(ServerSettings):
+@@ -286,6 +306,57 @@ class AppSettings(ServerSettings):
      HTTP_CACHE_CONFIGURE_TTL: int | None = 86400
      DOWNLOAD_GENERIC_TRACKERS: bool | None = False
      SMART_LANGUAGE_DETECTION: bool | None = False
@@ -5578,7 +5662,7 @@ index 835a975..6cde574 100644
  
      # CometNet P2P Network Configuration
      COMETNET_ENABLED: bool | None = False
-@@ -653,12 +722,27 @@ class AppSettings(ServerSettings):
+@@ -622,12 +693,27 @@ class AppSettings(ServerSettings):
          "JACKETT_URL",
          "PROWLARR_URL",
          "PUBLIC_BASE_URL",
@@ -5608,10 +5692,10 @@ index 835a975..6cde574 100644
  
      def is_scraper_enabled(self, scraper_setting: bool | str, context: str):
 diff --git a/comet/core/schema_migrations.py b/comet/core/schema_migrations.py
-index 7fe4809..13fcb36 100644
+index 9cbc8ae..d438052 100644
 --- a/comet/core/schema_migrations.py
 +++ b/comet/core/schema_migrations.py
-@@ -20,6 +20,11 @@ from comet.core.schema_specs import (
+@@ -21,6 +21,11 @@ from comet.core.schema_specs import (
      DEBRID_ACCOUNT_MAGNETS_TABLE_SPEC,
      DEBRID_ACCOUNT_SYNC_STATE_TABLE_SPEC,
      DEBRID_AVAILABILITY_TABLE_SPEC,
@@ -5623,7 +5707,7 @@ index 7fe4809..13fcb36 100644
      DMM_ENTRIES_TABLE_SPEC,
      DMM_INGESTED_FILES_TABLE_SPEC,
      DOWNLOAD_LINKS_CACHE_TABLE_SPEC,
-@@ -994,6 +999,30 @@ async def _migration_media_demand_scrape_coverage(ctx: MigrationContext):
+@@ -1063,6 +1068,30 @@ async def _migration_media_demand_indexes(ctx: MigrationContext):
      return True
  
  
@@ -5654,7 +5738,7 @@ index 7fe4809..13fcb36 100644
  MIGRATIONS = [
      ("2026030901_foundation", _migration_foundation),
      ("2026030902_backfill_canonical_tables", _migration_backfill_canonical_tables),
-@@ -1018,4 +1047,9 @@ MIGRATIONS = [
+@@ -1087,6 +1116,11 @@ MIGRATIONS = [
          _migration_media_demand_scrape_coverage,
      ),
      ("2026072701_imdb_title_lookup", _migration_imdb_title_lookup),
@@ -5663,9 +5747,11 @@ index 7fe4809..13fcb36 100644
 +    ("2026110101_pt_filenames", _migration_pt_filenames),
 +    ("2026110201_dub_watch", _migration_dub_watch),
 +    ("2026110202_audio_probe", _migration_audio_probe),
- ]
+     (
+         "2026111001_debrid_account_snapshot_diff",
+         _migration_debrid_account_snapshot_diff,
 diff --git a/comet/core/schema_specs.py b/comet/core/schema_specs.py
-index cd66755..aa70756 100644
+index 9841f7f..cbe41c5 100644
 --- a/comet/core/schema_specs.py
 +++ b/comet/core/schema_specs.py
 @@ -235,6 +235,93 @@ IMDB_TITLE_LOOKUP_TABLE_SPEC = ManagedTableSpec(
@@ -5763,17 +5849,18 @@ index cd66755..aa70756 100644
      table_name="series_episode_index",
      create_sql="""
 diff --git a/comet/debrid/stremthru.py b/comet/debrid/stremthru.py
-index 90a2aa5..9299772 100644
+index 07096b6..0bc6db2 100644
 --- a/comet/debrid/stremthru.py
 +++ b/comet/debrid/stremthru.py
-@@ -1,4 +1,6 @@
+@@ -1,17 +1,23 @@
  import asyncio
 +import re
 +import time
  from urllib.parse import quote, unquote
  
- import aiohttp
-@@ -6,12 +8,14 @@ from RTN import normalize_title, parse, title_match
++import aiohttp
++
+ from RTN import normalize_title, parse, title_match
  
  from comet.core.execution import get_executor
  from comet.core.logger import logger
@@ -5785,11 +5872,12 @@ index 90a2aa5..9299772 100644
  from comet.services.filtering import exact_alias_match
 +from comet.services.anime import anime_mapper
  from comet.services.torrent_manager import torrent_update_queue
+ from comet.services.trackers import normalize_trackers
 +from comet.services.trackers import trackers as generic_trackers
+ from comet.utils.http_client import HttpSession
  from comet.utils.parsing import (
      ensure_multi_language,
-     is_video,
-@@ -20,6 +24,83 @@ from comet.utils.parsing import (
+@@ -21,6 +27,83 @@ from comet.utils.parsing import (
  )
  
  
@@ -5873,7 +5961,48 @@ index 90a2aa5..9299772 100644
  def batch_parse(filenames):
      parsed_results = [parse(f) for f in filenames]
      for parsed in parsed_results:
-@@ -136,6 +217,8 @@ class StremThru:
+@@ -28,6 +111,40 @@ def batch_parse(filenames):
+     return parsed_results
+ 
+ 
++# Filtro rápido antes do parse (RTN): num pedido de episódio, arquivo com um único
++# "SxxEyy" claro de OUTRO episódio, sem data no nome, nunca passaria na regra
++# estrita (match_parsed_episode_target). Pular o parse dele poupa segundos nos
++# pacotes de temporada/série completa. Anime fica fora (numeração absoluta).
++_SXE_RE = re.compile(r"(?<![a-z0-9])s(\d{1,2})[ ._-]?e(\d{1,3})(?!\d)", re.I)
++_MULTI_EP_RE = re.compile(r"^(?:[ ._-]?e\d{1,3}|[ ._]?-[ ._]?(?:e|ep)?\d{1,3}(?!\d))", re.I)
++_DATE_RE = re.compile(
++    r"(?<!\d)(?:19|20)\d{2}[ ._-](?:0[1-9]|1[0-2])[ ._-](?:0[1-9]|[12]\d|3[01])(?!\d)"
++)
++
++
++# "3x07" (temporada x episódio); "1920x1080" não casa (dígito antes do número)
++_NXN_RE = re.compile(r"(?<![a-z0-9])(\d{1,2})x(\d{2,3})(?![0-9a-z])", re.I)
++_NXN_MULTI_RE = re.compile(r"^(?:[ ._]?-[ ._]?(?:\d{1,2}x)?\d{2,3}(?!\d)|[ ._]?&[ ._]?)", re.I)
++
++
++def surely_other_episode(filename: str, season: int, episode: int) -> bool:
++    sxe = list(_SXE_RE.finditer(filename))
++    nxn = list(_NXN_RE.finditer(filename))
++    if len(sxe) + len(nxn) != 1:
++        return False
++    if sxe:
++        m = sxe[0]
++        if _MULTI_EP_RE.match(filename[m.end():]):
++            return False
++    else:
++        m = nxn[0]
++        if _NXN_MULTI_RE.match(filename[m.end():]):
++            return False
++    if _DATE_RE.search(filename):
++        return False
++    return (int(m.group(1)), int(m.group(2))) != (season, episode)
++
++
+ def _prepare_cached_torrents(responses, *, is_offcloud: bool):
+     prepared = []
+     filenames = []
+@@ -143,6 +260,8 @@ class StremThru:
          season: int,
          episode: int,
          target_air_date: str | None,
@@ -5882,7 +6011,7 @@ index 90a2aa5..9299772 100644
      ) -> bool:
          return match_parsed_episode_target(
              parsed,
-@@ -143,6 +226,8 @@ class StremThru:
+@@ -150,6 +269,8 @@ class StremThru:
              episode,
              target_air_date=target_air_date,
              reject_unknown_episode_files=True,
@@ -5891,7 +6020,7 @@ index 90a2aa5..9299772 100644
          )
  
      async def _episode_request_context(
-@@ -151,7 +236,7 @@ class StremThru:
+@@ -158,7 +279,7 @@ class StremThru:
          season: int | None,
          episode: int | None,
          target_air_date: str | None = None,
@@ -5900,7 +6029,7 @@ index 90a2aa5..9299772 100644
          is_episode_request = (
              isinstance(series_id, str)
              and series_id.startswith("tt")
-@@ -159,19 +244,32 @@ class StremThru:
+@@ -166,19 +287,32 @@ class StremThru:
              and episode is not None
          )
          if not is_episode_request:
@@ -5938,7 +6067,7 @@ index 90a2aa5..9299772 100644
          ) as response:
              try:
                  data = await response.json(content_type=None)
-@@ -198,7 +296,7 @@ class StremThru:
+@@ -205,7 +339,7 @@ class StremThru:
                          message or f"{self.store_name}: Failed to {action}.",
                          error_code=error.get("code"),
                          upstream_error_code=self._extract_upstream_error_code(upstream),
@@ -5947,7 +6076,7 @@ index 90a2aa5..9299772 100644
                      )
                  elif error:
                      raise DebridLinkGenerationError(
-@@ -206,7 +304,7 @@ class StremThru:
+@@ -213,7 +347,7 @@ class StremThru:
                          str(error)
                          if isinstance(error, str)
                          else f"{self.store_name}: Failed to {action}.",
@@ -5956,13 +6085,14 @@ index 90a2aa5..9299772 100644
                      )
  
                  if response.status < 400:
-@@ -255,6 +353,19 @@ class StremThru:
+@@ -262,6 +396,20 @@ class StremThru:
                  f"Exception while checking hash instant availability on {self.store_name}: {e}"
              )
  
 +    async def delete_magnet(self, magnet_id: str) -> bool:
 +        try:
-+            async with self.session.delete(
++            async with self.session.request(
++                "DELETE",
 +                f"{self.base_url}/magnets/{magnet_id}?client_ip={self.client_ip}",
 +                headers=self._headers(),
 +            ) as response:
@@ -5976,7 +6106,7 @@ index 90a2aa5..9299772 100644
      async def list_magnets(self, limit: int = 500, offset: int = 0):
          try:
              async with self.session.get(
-@@ -305,6 +416,8 @@ class StremThru:
+@@ -312,6 +460,8 @@ class StremThru:
              requested_season,
              requested_episode,
              target_air_date,
@@ -5985,7 +6115,38 @@ index 90a2aa5..9299772 100644
          ) = await self._episode_request_context(
              requested_series_id,
              requested_season,
-@@ -361,6 +474,8 @@ class StremThru:
+@@ -319,6 +469,30 @@ class StremThru:
+             target_air_date=target_air_date,
+         )
+ 
++        if (
++            is_episode_request
++            and not is_anime
++            and not is_offcloud
++            and requested_season is not None
++            and requested_episode is not None
++        ):
++            skipped = 0
++            for torrent in cached_torrents:
++                kept = [
++                    (file, filename)
++                    for file, filename in torrent["files"]
++                    if not surely_other_episode(filename, requested_season, requested_episode)
++                ]
++                skipped += len(torrent["files"]) - len(kept)
++                torrent["files"] = kept
++            if skipped:
++                filenames_to_parse = [
++                    filename for torrent in cached_torrents for _, filename in torrent["files"]
++                ]
++                logger.debug(
++                    f"{self.store_name}: {skipped} arquivos de outros episódios pulados antes do parse"
++                )
++
+         parsed_iter = iter([])
+         if filenames_to_parse:
+             loop = asyncio.get_running_loop()
+@@ -368,6 +542,8 @@ class StremThru:
                          requested_season,
                          requested_episode,
                          target_air_date,
@@ -5994,17 +6155,17 @@ index 90a2aa5..9299772 100644
                      ):
                          continue
                      season = requested_season
-@@ -426,25 +541,44 @@ class StremThru:
+@@ -433,25 +609,44 @@ class StremThru:
          try:
              magnet_uri = f"magnet:?xt=urn:btih:{hash}&dn={quote(torrent_name)}"
  
 -            if sources:
--                for source in sources:
--                    magnet_uri += f"&tr={quote(source, safe='')}"
+-                for tracker in normalize_trackers(sources):
+-                    magnet_uri += f"&tr={quote(tracker, safe='')}"
 +            # Sem trackers (ex.: hashes do Torrentio/StremThru), o Real-Debrid
 +            # nao acha peers e responde magnet_error: usa a lista generica.
-+            for source in sources or generic_trackers[:20]:
-+                magnet_uri += f"&tr={quote(source, safe='')}"
++            for tracker in normalize_trackers(sources or generic_trackers[:20]):
++                magnet_uri += f"&tr={quote(tracker, safe='')}"
  
 -            magnet = await self._post_store_json(
 -                f"/magnets?client_ip={self.client_ip}",
@@ -6049,7 +6210,7 @@ index 90a2aa5..9299772 100644
                  )
              if magnet_status in self._MAGNET_INVALID_STATUSES:
                  raise DebridLinkGenerationError(
-@@ -501,7 +635,39 @@ class StremThru:
+@@ -508,7 +703,39 @@ class StremThru:
                  season,
                  episode,
                  target_air_date,
@@ -6089,7 +6250,7 @@ index 90a2aa5..9299772 100644
  
              for file, filename, parsed in zip(
                  video_files, filenames_to_parse, parsed_results
-@@ -522,6 +688,8 @@ class StremThru:
+@@ -529,6 +756,8 @@ class StremThru:
                          season,
                          episode,
                          target_air_date,
@@ -6098,7 +6259,7 @@ index 90a2aa5..9299772 100644
                      ):
                          continue
                      file_season = season
-@@ -534,7 +702,14 @@ class StremThru:
+@@ -541,7 +770,14 @@ class StremThru:
                  # Season + Episode matching (highest priority)
                  if season is not None and episode is not None:
                      season_matches = (not parsed.seasons) or (season in parsed.seasons)
@@ -6127,10 +6288,10 @@ index b11ec38..f1361fe 100644
      server = uvicorn.Server(config=config)
  
 diff --git a/comet/metadata/episode_index.py b/comet/metadata/episode_index.py
-index 7521a09..54a81d6 100644
+index 487b13e..274e442 100644
 --- a/comet/metadata/episode_index.py
 +++ b/comet/metadata/episode_index.py
-@@ -344,3 +344,44 @@ class EpisodeIndexService:
+@@ -343,3 +343,44 @@ class EpisodeIndexService:
                  return cached_episode
  
          return await self._get_cached_episode(series_id, normalized_air_date, None)
@@ -6454,19 +6615,20 @@ index 0000000..246c38b
 +
 +        return result
 diff --git a/comet/metadata/tmdb.py b/comet/metadata/tmdb.py
-index 6dcc906..53f92c3 100644
+index 807c25a..1fe0ad4 100644
 --- a/comet/metadata/tmdb.py
 +++ b/comet/metadata/tmdb.py
-@@ -2,7 +2,7 @@ from datetime import date
- 
- import aiohttp
+@@ -1,6 +1,8 @@
+ from datetime import date
  
 -from comet.core.logger import logger
++import aiohttp
++
 +from comet.core.logger import logger, record_source_error, record_source_success
  from comet.core.models import settings
+ from comet.utils.http_client import HttpSession
  from comet.utils.languages import merge_aliases
- 
-@@ -196,12 +196,16 @@ class TMDBApi:
+@@ -195,12 +197,16 @@ class TMDBApi:
                  f"{self.base_url}/{path}", headers=self.headers
              ) as response:
                  if response.status != 200:
@@ -7062,7 +7224,7 @@ index 0000000..e735c7f
 +
 +        return all_results
 diff --git a/comet/scrapers/manager.py b/comet/scrapers/manager.py
-index 3dd3b5e..741caa7 100644
+index 3dd3b5e..8f8c817 100644
 --- a/comet/scrapers/manager.py
 +++ b/comet/scrapers/manager.py
 @@ -5,7 +5,13 @@ import os
@@ -7113,6 +7275,28 @@ index 3dd3b5e..741caa7 100644
              logger.warning(f"Scraper {name} failed: {e}")  # todo: better error handling
              results = []
          duration = time.perf_counter() - started_at
+@@ -128,7 +146,7 @@ class ScraperManager:
+             return None
+         return parsed_url
+ 
+-    async def scrape_all(self, request: ScrapeRequest):
++    async def scrape_all(self, request: ScrapeRequest, started: list | None = None):
+         tasks = []
+         is_anime_content = None
+         for scraper_name, scraper_class in self.scrapers.items():
+@@ -240,6 +258,12 @@ class ScraperManager:
+                         )
+                     )
+ 
++        # Quem pediu (busca progressiva) fica sabendo quais fontes começaram.
++        if started is not None:
++            try:
++                started.extend(c.cr_frame.f_locals["name"] for c in tasks)
++            except Exception:
++                started.clear()
+         scraper_tasks = [asyncio.create_task(task) for task in tasks]
+         try:
+             for future in asyncio.as_completed(scraper_tasks):
 diff --git a/comet/scrapers/mediafusion.py b/comet/scrapers/mediafusion.py
 index 9ebcf1d..6357c75 100644
 --- a/comet/scrapers/mediafusion.py
@@ -7213,72 +7397,45 @@ index 09cc847..249ab1f 100644
              "size": stream.get("sizebytes"),
              "tracker": f"Peerflix|{tracker}"
 diff --git a/comet/scrapers/prowlarr.py b/comet/scrapers/prowlarr.py
-index 9db107e..29841e7 100644
+index fa1cbd4..ca4338c 100644
 --- a/comet/scrapers/prowlarr.py
 +++ b/comet/scrapers/prowlarr.py
-@@ -16,6 +16,7 @@ from comet.services.torrent_manager import (
-     extract_torrent_metadata,
-     extract_trackers_from_magnet,
- )
+@@ -11,32 +11,51 @@ from comet.scrapers.base import (
+ from comet.scrapers.helpers.indexer import resolve_indexer_release
+ from comet.scrapers.models import ScrapeRequest, ScrapeResult
+ from comet.services.indexer_manager import indexer_manager
 +from comet.utils.formatting import normalize_info_hash
  
  
  class ProwlarrScraper(BaseScraper):
-@@ -37,6 +38,24 @@ class ProwlarrScraper(BaseScraper):
- 
-         torrents = []
- 
-+        if result.get("infoHash"):
-+            base_torrent["infoHash"] = normalize_info_hash(result["infoHash"])
-+            magnet = result.get("magnetUrl") or result.get("guid") or ""
-+            if isinstance(magnet, str) and magnet.startswith("magnet:"):
-+                base_torrent["sources"] = extract_trackers_from_magnet(magnet)
-+
-+                await add_torrent_queue.add_torrent(
-+                    magnet,
-+                    base_torrent["seeders"],
-+                    base_torrent["tracker"],
-+                    media_id,
-+                    season,
-+                    base_torrent["infoHash"],
-+                )
-+
-+            torrents.append(base_torrent)
-+            return torrents
-+
-         if "downloadUrl" in result:
-             content, magnet_hash, magnet_url = await download_torrent(
-                 self.session, result["downloadUrl"]
-@@ -56,7 +75,7 @@ class ProwlarrScraper(BaseScraper):
-                     return torrents
- 
-             if magnet_hash:
--                base_torrent["infoHash"] = magnet_hash.lower()
-+                base_torrent["infoHash"] = normalize_info_hash(magnet_hash)
-                 base_torrent["sources"] = extract_trackers_from_magnet(magnet_url)
- 
-                 await add_torrent_queue.add_torrent(
-@@ -71,31 +90,23 @@ class ProwlarrScraper(BaseScraper):
-                 torrents.append(base_torrent)
-                 return torrents
- 
--        if result.get("infoHash"):
--            base_torrent["infoHash"] = result["infoHash"].lower()
--            if "guid" in result and result["guid"].startswith("magnet:"):
--                base_torrent["sources"] = extract_trackers_from_magnet(result["guid"])
--
--                await add_torrent_queue.add_torrent(
--                    result["guid"],
--                    base_torrent["seeders"],
--                    base_torrent["tracker"],
--                    media_id,
--                    season,
--                    base_torrent["infoHash"],
--                )
--
--            torrents.append(base_torrent)
--
-         return torrents
+     async def process_torrent(self, result: dict, media_id: str, season: int):
+         guid = result.get("guid")
+-        return await resolve_indexer_release(
++        magnet = result.get("magnetUrl") or guid or ""
++        raw_hash = result.get("infoHash")
++        results = await resolve_indexer_release(
+             self.session,
+             title=result["title"],
+             seeders=result["seeders"],
+             size=result["size"],
+             tracker=result["indexer"],
+-            info_hash=result.get("infoHash"),
+-            magnet_url=guid if guid and guid.startswith("magnet:") else None,
++            info_hash=normalize_info_hash(raw_hash)
++            if isinstance(raw_hash, str) and raw_hash
++            else None,
++            magnet_url=magnet
++            if isinstance(magnet, str) and magnet.startswith("magnet:")
++            else None,
+             download_url=result.get("downloadUrl"),
+             grab_known_hash=settings.PROWLARR_GRAB_KNOWN_HASHES,
+             media_id=media_id,
+             season=season,
+         )
++        for torrent in results:
++            if torrent.get("infoHash"):
++                torrent["infoHash"] = normalize_info_hash(torrent["infoHash"])
++        return results
  
 -    async def _fetch_search_results(self, query):
 +    async def _fetch_search_results(
@@ -7301,7 +7458,7 @@ index 9db107e..29841e7 100644
          async with self.session.get(
              url,
              params=params,
-@@ -110,17 +121,18 @@ class ProwlarrScraper(BaseScraper):
+@@ -51,17 +70,18 @@ class ProwlarrScraper(BaseScraper):
              return data
  
      async def scrape(self, request: ScrapeRequest):
@@ -7325,19 +7482,26 @@ index 9db107e..29841e7 100644
  
          if not settings.PROWLARR_INDEXERS:
              logger.warning("No Prowlarr indexers available, skipping scrape.")
-@@ -130,15 +142,53 @@ class ProwlarrScraper(BaseScraper):
+@@ -71,15 +91,53 @@ class ProwlarrScraper(BaseScraper):
          seen: set[str] = set()
  
          queries = request.title_queries(include_episode_variants=True)
 +        active_ids = list(settings.PROWLARR_INDEXERS)
 +        search_tasks = []
-+
+ 
+-        try:
+-            responses = await gather_with_error_logging(
+-                (
+-                    f"Prowlarr query {query!r} ({self.url})",
+-                    self._fetch_search_results(query),
+-                )
+-                for query in queries
 +        if request.media_only_id.startswith("tt"):
 +            imdb_capable = (
 +                indexer_manager.prowlarr_imdb_tv_ids
 +                if request.media_type == "series"
 +                else indexer_manager.prowlarr_imdb_movie_ids
-+            )
+             )
 +            imdb_ids = [idx for idx in active_ids if idx in imdb_capable]
 +            text_ids = [idx for idx in active_ids if idx not in imdb_capable]
 +            if imdb_ids:
@@ -7364,12 +7528,7 @@ index 9db107e..29841e7 100644
 +                    )
 +        else:
 +            text_ids = active_ids
- 
--        try:
--            responses = await gather_with_error_logging(
--                (
--                    f"Prowlarr query {query!r} ({self.url})",
--                    self._fetch_search_results(query),
++
 +        if text_ids:
 +            for query in queries:
 +                search_tasks.append(
@@ -7377,16 +7536,14 @@ index 9db107e..29841e7 100644
 +                        f"Prowlarr query {query!r} ({self.url})",
 +                        self._fetch_search_results(query, text_ids, "search"),
 +                    )
-                 )
--                for query in queries
--            )
++                )
 +
 +        try:
 +            responses = await gather_with_error_logging(search_tasks)
              all_results = []
              for response in responses:
                  all_results.extend(response)
-@@ -148,10 +198,17 @@ class ProwlarrScraper(BaseScraper):
+@@ -89,10 +147,17 @@ class ProwlarrScraper(BaseScraper):
                  if not isinstance(result, dict):
                      continue
                  info_url = result.get("infoUrl")
@@ -7471,10 +7628,10 @@ index b73981c..44acb28 100644
              title = title_full.split("\n")[0]
  
 diff --git a/comet/services/anime.py b/comet/services/anime.py
-index 13cfaa3..bc78e76 100644
+index fc70cc4..7be2ff8 100644
 --- a/comet/services/anime.py
 +++ b/comet/services/anime.py
-@@ -1,12 +1,14 @@
+@@ -1,11 +1,13 @@
  import asyncio
  import os
 +import re
@@ -7482,14 +7639,13 @@ index 13cfaa3..bc78e76 100644
 +import unicodedata
  from contextlib import asynccontextmanager
  
- import aiohttp
  import orjson
  
 -from comet.core.database import backend_lock, database
 +from comet.core.database import IS_SQLITE, backend_lock, database
  from comet.core.logger import logger
  from comet.core.models import settings
- from comet.utils.memory import trim_process_memory
+ from comet.utils.http_client import HttpSession
 @@ -57,6 +59,42 @@ async def _anime_refresh_lock():
          yield
  
@@ -11537,10 +11693,10 @@ index 0000000..f5927f0
 +}
 diff --git a/comet/services/catalogs.py b/comet/services/catalogs.py
 new file mode 100644
-index 0000000..ab06352
+index 0000000..4836a2c
 --- /dev/null
 +++ b/comet/services/catalogs.py
-@@ -0,0 +1,4326 @@
+@@ -0,0 +1,4335 @@
 +import asyncio
 +import datetime
 +import json
@@ -14140,20 +14296,29 @@ index 0000000..ab06352
 +        tasks = [_resolve_find_imdb(tmdb, tt, media_type) for tt in not_in_hist]
 +        resolved = await asyncio.gather(*tasks, return_exceptions=True)
 +
-+        candidates = []
-+        for r in resolved:
-+            if isinstance(r, dict):
-+                try:
-+                    rating = float(r.get("imdbRating") or 0.0)
-+                except (ValueError, TypeError):
-+                    rating = 0.0
-+                if rating >= 7.0:
-+                    candidates.append(r)
++        def _rating(r: dict) -> float:
++            try:
++                return float(r.get("imdbRating") or 0.0)
++            except (ValueError, TypeError):
++                return 0.0
 +
++        rated = [r for r in resolved if isinstance(r, dict)]
++        candidates = [r for r in rated if _rating(r) >= 7.0]
 +        candidates.sort(key=lambda x: str(x.get("id")))
-+        if not candidates:
++        if not candidates and not rated:
 +            return []
 +        chosen = rng.sample(candidates, min(len(candidates), 10))
++        # Poucos prontos com nota 7+: completa a fileira com nota 6,5 e depois 6,0
++        for floor, ceil in ((6.5, 7.0), (6.0, 6.5)):
++            if len(chosen) >= 10:
++                break
++            extra = sorted(
++                (r for r in rated if floor <= _rating(r) < ceil),
++                key=lambda x: str(x.get("id")),
++            )
++            chosen += rng.sample(extra, min(len(extra), 10 - len(chosen)))
++        if not chosen:
++            return []
 +
 +        lucky_raw = [{"id": m["_tmdb_id"]} for m in chosen if m.get("_tmdb_id")]
 +        lucky_provs = await resolve_watch_providers(media_type, lucky_raw, session, tmdb)
@@ -15902,10 +16067,10 @@ index 819551b..23202e1 100644
  
          file_index = cls._coerce_file_index(file_index)
 diff --git a/comet/services/debrid_account_scraper.py b/comet/services/debrid_account_scraper.py
-index c7d08bd..6b4aa07 100644
+index 1044e20..428e163 100644
 --- a/comet/services/debrid_account_scraper.py
 +++ b/comet/services/debrid_account_scraper.py
-@@ -586,6 +586,7 @@ async def get_account_torrents_for_media(
+@@ -549,6 +549,7 @@ async def get_account_torrents_for_media(
      remove_adult_content: bool,
      target_air_date: str | None = None,
      reject_unknown_episode_files: bool = False,
@@ -15913,7 +16078,7 @@ index c7d08bd..6b4aa07 100644
  ):
      account_torrents = {}
      service_cache_status = {}
-@@ -672,6 +673,7 @@ async def get_account_torrents_for_media(
+@@ -639,6 +640,7 @@ async def get_account_torrents_for_media(
              media_type,
              aliases,
              remove_adult_content,
@@ -16108,10 +16273,10 @@ index 0000000..4c2b0a7
 +                break
 diff --git a/comet/services/direct_addons.py b/comet/services/direct_addons.py
 new file mode 100644
-index 0000000..9c6108d
+index 0000000..9664a9d
 --- /dev/null
 +++ b/comet/services/direct_addons.py
-@@ -0,0 +1,879 @@
+@@ -0,0 +1,881 @@
 +import asyncio
 +import json
 +import random
@@ -16927,6 +17092,7 @@ index 0000000..9c6108d
 +                        "_is_pt": False,
 +                        "_res": res or "HD",
 +                        "_is_direct": True,
++                        "_tab": curto,
 +                    },
 +                    False, 9, order_idx,
 +                ))
@@ -16974,6 +17140,7 @@ index 0000000..9c6108d
 +                "_is_pt": is_pt,
 +                "_res": res or "HD",
 +                "_is_direct": True,
++                "_tab": curto,
 +            }
 +            converted_items.append((clean_stream, is_pt, res_rank, order_idx))
 +            order_idx += 1
@@ -21727,19 +21894,19 @@ index 0000000..a7ec0a7
 +if __name__ == "__main__":
 +    sys.exit(_cli(sys.argv[1:]))
 diff --git a/comet/services/indexer_manager.py b/comet/services/indexer_manager.py
-index 81fb382..f1528ef 100644
+index f416a02..a82c07a 100644
 --- a/comet/services/indexer_manager.py
 +++ b/comet/services/indexer_manager.py
-@@ -91,6 +91,8 @@ class IndexerManager:
+@@ -89,6 +89,8 @@ class IndexerManager:
          self.original_prowlarr_config = settings.PROWLARR_INDEXERS.copy()
          self.jackett_initialized = asyncio.Event()
          self.prowlarr_initialized = asyncio.Event()
 +        self.prowlarr_imdb_movie_ids: set[str] = set()
 +        self.prowlarr_imdb_tv_ids: set[str] = set()
  
-     async def get_session(self):
-         if self.session is None or self.session.closed:
-@@ -196,6 +198,23 @@ class IndexerManager:
+     async def _fetch_prowlarr_json(self, session, path: str, headers: dict):
+         async with session.get(
+@@ -184,6 +186,23 @@ class IndexerManager:
                      current_time,
                  )
  
@@ -27085,10 +27252,10 @@ index 0000000..aac7869
 +        await asyncio.sleep(1800)
 diff --git a/comet/services/nightly.py b/comet/services/nightly.py
 new file mode 100644
-index 0000000..a0a948e
+index 0000000..d951290
 --- /dev/null
 +++ b/comet/services/nightly.py
-@@ -0,0 +1,729 @@
+@@ -0,0 +1,734 @@
 +from __future__ import annotations
 +
 +import asyncio
@@ -27417,6 +27584,11 @@ index 0000000..a0a948e
 +
 +    # d. 8 primeiros itens de cada fileira principal do link pessoal (sem repetidos)
 +    principal_rows = [
++        # pessoais primeiro: a lista fica pronta na memória para a TV (stream_tabs)
++        ("movie", "comet_mylist"),
++        ("series", "comet_mylist"),
++        ("series", "comet_newep"),
++        ("series", "comet_dubready"),
 +        ("movie", "comet_top10"),
 +        ("series", "comet_top10"),
 +        ("movie", "comet_trending"),
@@ -28042,10 +28214,10 @@ index 0000000..ac2aa7a
 +_TASKS: set = set()
 diff --git a/comet/services/offline_library.py b/comet/services/offline_library.py
 new file mode 100644
-index 0000000..34ca653
+index 0000000..91bc082
 --- /dev/null
 +++ b/comet/services/offline_library.py
-@@ -0,0 +1,1720 @@
+@@ -0,0 +1,1787 @@
 +"""Módulo de biblioteca local offline no Galaxy A71 + bot Telegram (/baixar).
 +
 +Permite baixar filmes e séries localmente no A71 para reprodução sem buffering,
@@ -28089,14 +28261,16 @@ index 0000000..34ca653
 +    httpx = None  # type: ignore
 +
 +try:
-+    from fastapi import APIRouter, HTTPException, Response
-+    from fastapi.responses import FileResponse
++    from fastapi import APIRouter, HTTPException, Request, Response
++    from fastapi.responses import FileResponse, StreamingResponse
 +    router: APIRouter | None = APIRouter()
 +except ImportError:
 +    APIRouter = None  # type: ignore
 +    HTTPException = None  # type: ignore
 +    Response = None  # type: ignore
 +    FileResponse = None  # type: ignore
++    StreamingResponse = None  # type: ignore
++    Request = None  # type: ignore
 +    router = None
 +
 +try:
@@ -28707,11 +28881,38 @@ index 0000000..34ca653
 +    return full_path, filename
 +
 +
++_REMOTE_UP: dict[str, tuple[float, bool]] = {}
++REMOTE_PROBE_TTL = 30.0
++
++
++def _remote_up(url: str) -> bool:
++    """O PC que guarda o arquivo está ligado? Conexão TCP de 0,6 s, resposta guardada 30 s."""
++    import socket
++    import urllib.parse as _up
++
++    p = _up.urlparse(url)
++    key = f"{p.hostname}:{p.port or 80}"
++    now = time.time()
++    hit = _REMOTE_UP.get(key)
++    if hit and now - hit[0] < REMOTE_PROBE_TTL:
++        return hit[1]
++    try:
++        with socket.create_connection((p.hostname, p.port or 80), timeout=0.6):
++            ok = True
++    except OSError:
++        ok = False
++    _REMOTE_UP[key] = (now, ok)
++    return ok
++
++
 +def get_local_entry(media_id: str, index_path: str | None = None) -> dict | None:
 +    idx = _load_index(index_path)
 +    entry = idx.get("items", {}).get(media_id)
 +    if not entry or not isinstance(entry, dict):
 +        return None
++    # Arquivo guardado no PC (D:), servido pela rede de casa (scripts/dub_merge/serve_lan.py)
++    if entry.get("remote_url"):
++        return entry if _remote_up(entry["remote_url"]) else None
 +    path = entry.get("path")
 +    if not path or not os.path.isfile(path):
 +        return None
@@ -28772,10 +28973,14 @@ index 0000000..34ca653
 +
 +    dubbed = bool(entry.get("dubbed", True))
 +    lang_tag = "🇧🇷 Dublado" if dubbed else "🎬 Original"
++    if entry.get("remote_url"):
++        where, how = "💾 No PC (D:)", "Toca pela rede de casa (PC precisa estar ligado)"
++    else:
++        where, how = "💾 Local no A71", "Toca direto do celular (sem buffering)"
 +
 +    return {
 +        "name": f"▶ Assistir\n💾 {res}",
-+        "description": f"💾 Local no A71 · {lang_tag} · {size_str}\nToca direto do celular (sem buffering)",
++        "description": f"{where} · {lang_tag} · {size_str}\n{how}",
 +        "url": url,
 +        "behaviorHints": {
 +            "notWebReady": False,
@@ -28817,13 +29022,47 @@ index 0000000..34ca653
 +        return (True, 999.0)
 +
 +
++_PROXY_HEADERS = ("content-type", "content-length", "content-range", "accept-ranges")
++
++
++async def _proxy_remote(url: str, request) -> Any:
++    """Repassa o vídeo do PC para o player, mantendo Range (avançar/voltar)."""
++    fwd = {}
++    if request.headers.get("range"):
++        fwd["Range"] = request.headers["range"]
++    client = httpx.AsyncClient(timeout=httpx.Timeout(15.0, read=60.0))
++    method = "HEAD" if request.method == "HEAD" else "GET"
++    try:
++        upstream = await client.send(client.build_request(method, url, headers=fwd), stream=True)
++    except httpx.HTTPError:
++        await client.aclose()
++        raise HTTPException(status_code=502, detail="PC com os vídeos não respondeu")
++    headers = {k: v for k, v in upstream.headers.items() if k.lower() in _PROXY_HEADERS}
++
++    async def body():
++        try:
++            async for chunk in upstream.aiter_raw(1 << 20):
++                yield chunk
++        finally:
++            await upstream.aclose()
++            await client.aclose()
++
++    if method == "HEAD":
++        await upstream.aclose()
++        await client.aclose()
++        return Response(status_code=upstream.status_code, headers=headers)
++    return StreamingResponse(body(), status_code=upstream.status_code, headers=headers)
++
++
 +# Rota FastAPI
 +if router is not None:
 +    @router.api_route("/offline/{token}/{media_id}/{filename}", methods=["GET", "HEAD"], tags=["Offline"])
-+    async def stream_offline_file(token: str, media_id: str, filename: str):
++    async def stream_offline_file(token: str, media_id: str, filename: str, request: Request):
 +        if not _is_valid_token(token):
 +            raise HTTPException(status_code=403, detail="Acesso negado: token inválido")
 +        entry = get_local_entry(media_id)
++        if entry and entry.get("remote_url"):
++            return await _proxy_remote(entry["remote_url"], request)
 +        if not entry or not os.path.isfile(entry.get("path", "")):
 +            raise HTTPException(status_code=404, detail="Arquivo offline não encontrado")
 +        filepath = entry["path"]
@@ -29976,7 +30215,7 @@ index 0000000..8d81cdd
 +        await asyncio.sleep(0.3)
 +    return done
 diff --git a/comet/services/orchestration.py b/comet/services/orchestration.py
-index aa43646..6bcfebc 100644
+index aa43646..12cec71 100644
 --- a/comet/services/orchestration.py
 +++ b/comet/services/orchestration.py
 @@ -1,5 +1,9 @@
@@ -29998,12 +30237,15 @@ index aa43646..6bcfebc 100644
  from comet.services.ranking import rank_worker
  from comet.services.torrent_manager import torrent_update_queue
  from comet.utils.languages import select_indexer_titles
-@@ -24,6 +28,12 @@ from comet.utils.parsing import (
+@@ -24,6 +28,15 @@ from comet.utils.parsing import (
  from comet.utils.torrent_cache import build_torrent_cache_where, normalize_search_params
  
  
 +# Busca progressiva (PROGRESSIVE_SOFT_S=0 desliga e volta a esperar todas as fontes).
 +_PROGRESSIVE_SOFT_S = float(os.environ.get("PROGRESSIVE_SOFT_S", "6") or 0)
++# Fontes que costumam passar de 5 s: a resposta não espera só por elas (o resto vai para o cache).
++_PROGRESSIVE_SLOW = frozenset({"Prowlarr", "BrSites", "Jackett"})
++_PROGRESSIVE_EARLY_MIN_S = 2.0
 +_PROGRESSIVE_MIN_RESULTS = int(os.environ.get("PROGRESSIVE_MIN_RESULTS", "3") or 1)
 +_PROGRESSIVE_TAILS: set[asyncio.Task] = set()
 +
@@ -30011,7 +30253,7 @@ index aa43646..6bcfebc 100644
  def _is_optional_int(value: object) -> bool:
      return value is None or type(value) is int
  
-@@ -76,6 +86,10 @@ class TorrentManager:
+@@ -76,6 +89,10 @@ class TorrentManager:
          target_air_date: str | None = None,
          reject_unknown_episode_files: bool = False,
          media_scope: MediaScope | None = None,
@@ -30022,7 +30264,7 @@ index aa43646..6bcfebc 100644
      ):
          self.media_type = media_type
          self.media_id = media_full_id
-@@ -94,6 +108,15 @@ class TorrentManager:
+@@ -94,6 +111,15 @@ class TorrentManager:
              else media_scope
          )
          self.aliases = aliases
@@ -30038,7 +30280,7 @@ index aa43646..6bcfebc 100644
          self.remove_adult_content = remove_adult_content
          self.is_kitsu = is_kitsu
          self.cache_media_ids = normalize_cache_media_ids(
-@@ -101,6 +124,16 @@ class TorrentManager:
+@@ -101,6 +127,16 @@ class TorrentManager:
          )
          self.target_air_date = target_air_date
          self.reject_unknown_episode_files = reject_unknown_episode_files
@@ -30055,7 +30297,7 @@ index aa43646..6bcfebc 100644
  
          self.seen_hashes = set()
          self.torrents = {}
-@@ -109,6 +142,49 @@ class TorrentManager:
+@@ -109,6 +145,49 @@ class TorrentManager:
          self.primary_cached = False
          self.live_result_timestamp = time.time()
  
@@ -30105,7 +30347,7 @@ index aa43646..6bcfebc 100644
      def _matches_requested_scope(
          self,
          parsed: ParsedData,
-@@ -116,6 +192,17 @@ class TorrentManager:
+@@ -116,6 +195,17 @@ class TorrentManager:
          reject_unknown_override: bool | None = None,
          scope_is_known: bool = False,
      ) -> bool:
@@ -30123,7 +30365,7 @@ index aa43646..6bcfebc 100644
          reject_unknown = (
              self.reject_unknown_episode_files
              if reject_unknown_override is None
-@@ -128,6 +215,8 @@ class TorrentManager:
+@@ -128,6 +218,8 @@ class TorrentManager:
              target_air_date=self.target_air_date,
              reject_unknown_episode_files=reject_unknown,
              scope_is_known=scope_is_known,
@@ -30132,7 +30374,7 @@ index aa43646..6bcfebc 100644
          )
  
      async def scrape_torrents(
-@@ -158,10 +247,13 @@ class TorrentManager:
+@@ -158,10 +250,13 @@ class TorrentManager:
              f"🔤 Indexer titles ({len(request.query_titles)}): {titles}",
          )
  
@@ -30150,7 +30392,7 @@ index aa43646..6bcfebc 100644
  
          await self.cache_torrents()
  
-@@ -170,7 +262,7 @@ class TorrentManager:
+@@ -170,7 +265,7 @@ class TorrentManager:
                  continue
  
              info_hash = torrent["infoHash"]
@@ -30159,7 +30401,7 @@ index aa43646..6bcfebc 100644
                  "fileIndex": torrent["fileIndex"],
                  "title": torrent["title"],
                  "seeders": torrent["seeders"],
-@@ -180,6 +272,140 @@ class TorrentManager:
+@@ -180,6 +275,158 @@ class TorrentManager:
                  "parsed": torrent["parsed"],
                  "updatedAt": self.live_result_timestamp,
              }
@@ -30236,12 +30478,24 @@ index aa43646..6bcfebc 100644
 +        de 5 a 25 s) continuam em 2º plano e vão para o cache, para a próxima abertura."""
 +        queue: asyncio.Queue = asyncio.Queue()
 +
++        started_names: list[str] = []
++        done_names: set[str] = set()
++
 +        async def pump():
 +            try:
-+                async for item in scraper_manager.scrape_all(request):
++                async for item in scraper_manager.scrape_all(request, started=started_names):
 +                    await queue.put(item)
 +            finally:
 +                await queue.put(None)
++
++        def only_slow_left() -> bool:
++            """Só faltam as fontes lentas (Prowlarr, BrSites...): dá para responder já."""
++            if not started_names:
++                return False
++            pending = [n for n in started_names if n not in done_names]
++            return bool(pending) and all(
++                n.split(" #")[0] in _PROGRESSIVE_SLOW for n in pending
++            )
 +
 +        pump_task = asyncio.create_task(pump())
 +        loop = asyncio.get_running_loop()
@@ -30262,8 +30516,12 @@ index aa43646..6bcfebc 100644
 +                if item is None:
 +                    await pump_task
 +                    return
++                done_names.add(item[0])
 +                await self.filter_manager(*item)
-+                if loop.time() >= soft_deadline and self._has_enough_for_answer():
++                if (
++                    loop.time() >= soft_deadline
++                    or (loop.time() - started >= _PROGRESSIVE_EARLY_MIN_S and only_slow_left())
++                ) and self._has_enough_for_answer():
 +                    break
 +        except BaseException:
 +            # Pedido cancelado antes de responder: não deixa scrapers órfãos rodando.
@@ -30273,7 +30531,9 @@ index aa43646..6bcfebc 100644
 +        logger.log(
 +            "SCRAPER",
 +            f"⚡ Busca progressiva: respondendo com {len(self.ready_to_cache)} torrents "
-+            f"em {loop.time() - started:.1f}s; o resto continua em 2º plano",
++            f"em {loop.time() - started:.1f}s; o resto continua em 2º plano "
++            f"(faltavam: {', '.join(n for n in started_names if n not in done_names) or '-'}"
++            f"{'' if started_names else '; lista de fontes indisponível'})",
 +        )
 +        # Estado próprio da cauda: a lista desta resposta não muda mais.
 +        tail = copy.copy(self)
@@ -30300,7 +30560,7 @@ index aa43646..6bcfebc 100644
  
      async def _fetch_cached_rows(self, media_id: str):
          where_clause, params = build_torrent_cache_where(
-@@ -204,7 +430,18 @@ class TorrentManager:
+@@ -204,7 +451,18 @@ class TorrentManager:
          )
          for cache_media_id, cache_rows in zip(self.cache_media_ids, cache_row_groups):
              if cache_rows and cache_media_id == self.media_only_id:
@@ -30320,7 +30580,7 @@ index aa43646..6bcfebc 100644
              rows.extend(cache_rows)
  
          if rows:
-@@ -244,8 +481,14 @@ class TorrentManager:
+@@ -244,8 +502,14 @@ class TorrentManager:
                      f"Skipping torrent cache row with invalid parsed data: {row['info_hash']}"
                  )
                  continue
@@ -30335,7 +30595,7 @@ index aa43646..6bcfebc 100644
              target_season = self.search_season
              if (
                  target_season is not None
-@@ -286,11 +529,27 @@ class TorrentManager:
+@@ -286,11 +550,27 @@ class TorrentManager:
          parsed_episodes = parsed.episodes or [None]
  
          if self.reject_unknown_episode_files and self.search_episode is not None:
@@ -30368,7 +30628,7 @@ index aa43646..6bcfebc 100644
  
          episode = None if len(parsed_episodes) > 1 else parsed_episodes[0]
          info_hash = torrent["infoHash"]
-@@ -383,6 +642,7 @@ class TorrentManager:
+@@ -383,6 +663,7 @@ class TorrentManager:
                  self.media_type,
                  self.aliases,
                  self.remove_adult_content,
@@ -30378,10 +30638,10 @@ index aa43646..6bcfebc 100644
          ]
 diff --git a/comet/services/podcasts.py b/comet/services/podcasts.py
 new file mode 100644
-index 0000000..e4f2d6a
+index 0000000..047d022
 --- /dev/null
 +++ b/comet/services/podcasts.py
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,352 @@
 +"""🎙️ Podcasts: os mais ouvidos do Brasil (Apple Podcasts), episódios tocando como a rádio.
 +
 +- Fileira `comet_podcasts` (série): o ranking de podcasts do Brasil da Apple
@@ -30397,6 +30657,7 @@ index 0000000..e4f2d6a
 +import asyncio
 +import hashlib
 +import html
++import json
 +import os
 +import re
 +import time
@@ -30411,10 +30672,11 @@ index 0000000..e4f2d6a
 +ROWS = [{"type": "series", "id": "comet_podcasts", "name": "🎙️ Podcasts mais ouvidos"}]
 +router = APIRouter(tags=["Stremio"])
 +
-+_CHART = "https://rss.applemarketingtools.com/api/v2/br/podcasts/top/{n}/podcasts.json"
++_CHART = "https://rss.marketingtools.apple.com/api/v2/br/podcasts/top/{n}/podcasts.json"
 +_LOOKUP = "https://itunes.apple.com/lookup?id={pid}&entity=podcast&country=BR"
 +_UA = {"User-Agent": "Mozilla/5.0 (NuvioComet podcasts)"}
 +_CHART_TTL = 6 * 3600
++_CHART_DISK = "data/podcasts_chart.json"  # último ranking bom: a fileira sobrevive a reinício + Apple fora
 +_FEED_TTL = 2 * 3600
 +_MAX_EPISODES = 120
 +
@@ -30457,9 +30719,25 @@ index 0000000..e4f2d6a
 +            if items:
 +                _chart.update(ts=time.time(), items=items)
 +                logger.info(f"🎙️ podcasts: {len(items)} no ranking do Brasil")
++                try:
++                    tmp = _CHART_DISK + ".tmp"
++                    with open(tmp, "w", encoding="utf-8") as f:
++                        json.dump(items, f, ensure_ascii=False)
++                    os.replace(tmp, _CHART_DISK)
++                except OSError as e:
++                    log_swallowed("podcasts.save_chart", e)
 +        except Exception as e:
 +            logger.warning(f"🎙️ podcasts: ranking falhou: {type(e).__name__}: {e}")
 +            _chart["ts"] = time.time() - _CHART_TTL + 600  # tenta de novo em 10 min
++        if not _chart["items"]:
++            try:
++                with open(_CHART_DISK, encoding="utf-8") as f:
++                    saved = json.load(f)
++                if isinstance(saved, list) and saved:
++                    _chart["items"] = saved
++                    logger.info(f"🎙️ podcasts: usando o último ranking salvo ({len(saved)})")
++            except (OSError, ValueError):
++                pass
 +    return _chart["items"]
 +
 +
@@ -35549,6 +35827,378 @@ index 0000000..efec780
 +        "signals": signals,
 +        "summary": ", ".join(signals),
 +    }
+diff --git a/comet/services/stream_tabs.py b/comet/services/stream_tabs.py
+new file mode 100644
+index 0000000..8fd8a3a
+--- /dev/null
++++ b/comet/services/stream_tabs.py
+@@ -0,0 +1,366 @@
++"""Lista de fontes guardada na memória + abas por fonte no Nuvio.
++
++Memória (item 1 da tarefa I): a lista pronta de cada título fica guardada por
++algumas horas. Um pedido igual recebe a lista na hora; se ela tiver mais de
++FRESH_S segundos, é refeita em segundo plano para a próxima vez. Pedidos
++simultâneos do mesmo título (o Nuvio chama todas as abas juntas) esperam uma
++única montagem.
++
++Abas: o Nuvio mostra uma aba por addon. Cada fonte vira um addon próprio em
++/{token}/fonte/{aba}/manifest.json. Com o token listado em STREAM_TABS_TOKENS,
++o addon principal entrega só os atalhos (▶ Assistir, 💎, 🎧, 📱, ☁️) e o que
++não tem aba; cada aba entrega a lista completa da sua fonte. Sem o token na
++lista, o principal continua com a lista inteira, como antes.
++"""
++
++import asyncio
++import ipaddress
++import json
++import re
++import time
++import unicodedata
++from collections import OrderedDict
++
++from fastapi import BackgroundTasks, Request
++from fastapi.responses import JSONResponse
++
++from comet.core.logger import logger
++from comet.core.models import settings
++
++FRESH_S = 60
++# A madrugada (05:10) e o fim da tarde (17:30) preparam as listas do dia;
++# cada uso de lista com mais de FRESH_S a refaz em segundo plano.
++MAX_STALE_S = 20 * 3600
++MAX_ITEMS = 300
++
++SHORTCUT_PREFIXES = ("▶", "💎", "🎧", "📱", "☁")
++FIXED_TABS = {
++    "torbox": "TorBox",
++    "realdebrid": "Real-Debrid",
++    "local": "💾 Local A71",
++    "fenixflix": "FenixFlix",
++    "megaembed": "MegaEmbed",
++    "froststream": "FrostStream",
++}
++_PLAYBACK_RE = re.compile(r"/playback/[0-9a-fA-F]{40}/(\d+)/")
++
++_memo: "OrderedDict[tuple, tuple[float, dict, bool, str | None]]" = OrderedDict()
++_inflight: dict[tuple, asyncio.Task] = {}
++_inflight_token: dict[tuple, str | None] = {}
++_refreshing: set[tuple] = set()
++
++
++def tab_slug(name: str) -> str:
++    s = unicodedata.normalize("NFKD", str(name or "")).encode("ascii", "ignore").decode()
++    return re.sub(r"[^a-z0-9]+", "", s.lower()) or "diretos"
++
++
++def tab_label(tab: str) -> str:
++    return FIXED_TABS.get(tab) or tab.capitalize()
++
++
++def tabs_enabled_for(b64config: str | None) -> bool:
++    raw = getattr(settings, "STREAM_TABS_TOKENS", None) or ""
++    allowed = {t.strip() for t in raw.split(",") if t.strip()}
++    return bool(b64config) and b64config in allowed
++
++
++def _shared_tokens() -> set[str]:
++    """Link pessoal e link do Nuvio usam a mesma configuração: dividem a memória."""
++    return {
++        t
++        for t in (settings.PERSONAL_LINK_TOKEN, settings.NUVIO_LINK_TOKEN)
++        if t
++    }
++
++
++def _key_token(b64config: str | None) -> str | None:
++    return "personal" if b64config in _shared_tokens() else b64config
++
++
++def _retoken(content: dict, src: str | None, dst: str | None) -> dict:
++    """Troca o token dentro dos links quando a lista veio do outro link pessoal."""
++    if not src or not dst or src == dst:
++        return content
++    a, b = f"/{src}/", f"/{dst}/"
++    out = []
++    for s in content.get("streams") or []:
++        if isinstance(s, dict) and any(a in str(s.get(k) or "") for k in ("url", "externalUrl")):
++            s = dict(s)
++            for k in ("url", "externalUrl"):
++                if isinstance(s.get(k), str):
++                    s[k] = s[k].replace(a, b)
++        out.append(s)
++    return {**content, "streams": out}
++
++
++def _is_remote(request: Request) -> bool:
++    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
++    if not xff:
++        return False
++    try:
++        ip = ipaddress.ip_address(xff)
++        return not (ip.is_private or ip.is_loopback)
++    except ValueError:
++        return False
++
++
++def _classify(stream: dict, services: list[str]) -> str | None:
++    url = stream.get("url") or ""
++    if "/offline/" in url:
++        return "local"
++    m = _PLAYBACK_RE.search(url)
++    if m:
++        idx = int(m.group(1))
++        if 0 <= idx < len(services):
++            return services[idx]
++        return None
++    if stream.get("_tab"):
++        return tab_slug(stream["_tab"])
++    return None
++
++
++def _is_shortcut(stream: dict) -> bool:
++    return (stream.get("name") or "").lstrip().startswith(SHORTCUT_PREFIXES)
++
++
++def _clean(stream: dict) -> dict:
++    if "_tab" not in stream:
++        return stream
++    out = dict(stream)
++    out.pop("_tab", None)
++    return out
++
++
++def select_streams(streams: list, tab: str | None, services: list[str], split: bool) -> list:
++    """Escolhe o que vai para o addon principal (tab=None) ou para uma aba."""
++    if not isinstance(streams, list):
++        return streams
++    items = [s for s in streams if isinstance(s, dict)]
++    if tab is None and not split:
++        return [_clean(s) for s in items]
++    classes = [_classify(s, services) for s in items]
++    if tab is None:
++        return [_clean(s) for s, c in zip(items, classes) if _is_shortcut(s) or c is None]
++    regular_urls = {
++        s.get("url") for s, c in zip(items, classes) if c == tab and not _is_shortcut(s)
++    }
++    out = []
++    for s, c in zip(items, classes):
++        if c != tab:
++            continue
++        # atalho que é cópia de um item da própria aba não se repete nela
++        if _is_shortcut(s) and s.get("url") in regular_urls:
++            continue
++        out.append(_clean(s))
++    return out
++
++
++def _services_of(b64config: str | None) -> list[str]:
++    from comet.core.config_validation import config_check
++
++    try:
++        cfg = config_check(b64config, strict_b64config=True) or {}
++        return [str(e.get("service") or "") for e in (cfg.get("_debridEntries") or [])]
++    except Exception:
++        return []
++
++
++def _remember(key: tuple, content: dict, is_empty: bool, token: str | None) -> None:
++    _memo[key] = (time.monotonic(), content, is_empty, token)
++    _memo.move_to_end(key)
++    while len(_memo) > MAX_ITEMS:
++        _memo.popitem(last=False)
++
++
++def _content_of(res) -> tuple[dict | None, bool]:
++    try:
++        if getattr(res, "status_code", 200) != 200:
++            return None, True
++        content = json.loads(bytes(res.body))
++        if not isinstance(content, dict) or not isinstance(content.get("streams"), list):
++            return None, True
++        return content, len(content["streams"]) == 0
++    except Exception:
++        return None, True
++
++
++async def _build(build_fn, key, request, media_type, media_id, background_tasks, b64config, chilllink, kodi):
++    """Monta a lista uma vez. Devolve (conteúdo ou None, resposta original)."""
++    res = await build_fn(
++        request=request,
++        media_type=media_type,
++        media_id=media_id,
++        background_tasks=background_tasks,
++        b64config=b64config,
++        chilllink=chilllink,
++        kodi=kodi,
++    )
++    content, is_empty = _content_of(res)
++    # só guarda listas com fontes; vazio ou erro é refeito no próximo pedido
++    if key is not None and content is not None and not is_empty:
++        _remember(key, content, is_empty, b64config)
++    return content, res
++
++
++def _refresh_later(build_fn, key, request, media_type, media_id, b64config, chilllink, kodi):
++    if key in _refreshing or key in _inflight:
++        return
++    _refreshing.add(key)
++
++    async def run():
++        try:
++            bg = BackgroundTasks()
++            _, res = await _build(
++                build_fn, key, request, media_type, media_id, bg, b64config, chilllink, kodi
++            )
++            task = getattr(res, "background", None)
++            if task is not None:
++                await task()
++        except Exception as e:
++            logger.debug(f"memória de fontes: atualização falhou para {media_id}: {e}")
++        finally:
++            _refreshing.discard(key)
++
++    asyncio.create_task(run())
++
++
++def _response(request, content: dict, is_empty: bool):
++    from comet.api.endpoints.stream import _build_stream_response
++
++    return _build_stream_response(request, content, is_empty=is_empty)
++
++
++async def serve_stream(
++    build_fn,
++    request: Request,
++    media_type: str,
++    media_id: str,
++    background_tasks: BackgroundTasks,
++    b64config: str | None,
++    chilllink: bool,
++    kodi: bool,
++    tab: str | None = None,
++):
++    clean_id = media_id.removesuffix(".json")
++    split = tabs_enabled_for(b64config)
++    cacheable = (
++        media_type in ("movie", "series")
++        and clean_id.startswith("tt")
++        and request.query_params.get("nolocal") != "1"
++        and bool(b64config)
++    )
++    if cacheable and settings.KIDS_LINK_TOKEN and b64config == settings.KIDS_LINK_TOKEN:
++        from comet.api.endpoints.stream import _is_kids_bedtime
++
++        if _is_kids_bedtime()[0]:
++            cacheable = False
++
++    if not cacheable:
++        res = await build_fn(
++            request=request,
++            media_type=media_type,
++            media_id=media_id,
++            background_tasks=background_tasks,
++            b64config=b64config,
++            chilllink=chilllink,
++            kodi=kodi,
++        )
++        if tab is None and not split:
++            return res
++        content, is_empty = _content_of(res)
++        if content is None:
++            return res if tab is None else _response(request, {"streams": []}, True)
++        streams = select_streams(content["streams"], tab, _services_of(b64config), split)
++        new = _response(request, {**content, "streams": streams}, len(streams) == 0)
++        new.background = getattr(res, "background", None)
++        return new
++
++    key = (_key_token(b64config), media_type, clean_id, _is_remote(request), bool(chilllink), bool(kodi))
++    now = time.monotonic()
++    # Pedido interno (madrugada, pré-busca, testes: sem X-Forwarded-For) sempre monta
++    # a lista de novo e a guarda; só o pedido do usuário lê a lista guardada.
++    from_user = bool(request.headers.get("x-forwarded-for"))
++    hit = _memo.get(key) if from_user else None
++    original = None
++    if hit is not None and now - hit[0] < MAX_STALE_S:
++        _memo.move_to_end(key)
++        content, is_empty = _retoken(hit[1], hit[3], b64config), hit[2]
++        age = now - hit[0]
++        if age > FRESH_S:
++            _refresh_later(build_fn, key, request, media_type, media_id, b64config, chilllink, kodi)
++        # o pedido do usuário (via Caddy) continua pré-buscando o próximo episódio
++        if (
++            tab is None
++            and media_type == "series"
++            and request.headers.get("x-forwarded-for")
++        ):
++            try:
++                parts = clean_id.split(":")
++                if len(parts) == 3:
++                    from comet.services.prefetch import trigger_prefetch_next_episode_later
++
++                    trigger_prefetch_next_episode_later(
++                        b64config, clean_id, int(parts[1]), int(parts[2])
++                    )
++            except Exception as e:
++                logger.debug(f"pré-busca (memória) falhou: {e}")
++        logger.debug(f"⚡ memória de fontes: {clean_id} ({age:.0f}s){' aba ' + tab if tab else ''}")
++    else:
++        task = _inflight.get(key)
++        if task is None:
++            task = asyncio.ensure_future(
++                _build(build_fn, key, request, media_type, media_id, background_tasks, b64config, chilllink, kodi)
++            )
++            _inflight[key] = task
++            _inflight_token[key] = b64config
++            task.add_done_callback(lambda _t, k=key: (_inflight.pop(k, None), _inflight_token.pop(k, None)))
++            content, original = await asyncio.shield(task)
++        else:
++            src = _inflight_token.get(key)
++            content, _ = await asyncio.shield(task)
++            if content is not None:
++                content = _retoken(content, src, b64config)
++        if content is None:
++            if original is not None and tab is None:
++                return original
++            return _response(request, {"streams": []}, True)
++        is_empty = len(content["streams"]) == 0
++
++    if (
++        original is not None
++        and tab is None
++        and not split
++        and not any(isinstance(s, dict) and "_tab" in s for s in content["streams"])
++    ):
++        return original
++    streams = select_streams(content["streams"], tab, _services_of(b64config) if (split or tab) else [], split)
++    new = _response(request, {**content, "streams": streams}, len(streams) == 0 if tab else is_empty)
++    if original is not None:
++        new.background = getattr(original, "background", None)
++    return new
++
++
++def tab_manifest(b64config: str, tab: str) -> dict:
++    label = tab_label(tab)
++    addon_id = getattr(settings, "ADDON_ID", None) or "comet"
++    return {
++        "id": f"{addon_id}.fonte.{tab}",
++        "version": "1.0.0",
++        "name": label,
++        "description": f"Fontes {label} do Comet A71",
++        "resources": [
++            {"name": "stream", "types": ["movie", "series"], "idPrefixes": ["tt"]}
++        ],
++        "types": ["movie", "series"],
++        "catalogs": [],
++        "behaviorHints": {"configurable": False, "configurationRequired": False},
++    }
++
++
++def tab_manifest_response(b64config: str, tab: str):
++    from comet.core.config_validation import config_check
++
++    if not config_check(b64config, strict_b64config=True):
++        return JSONResponse({"error": "not found"}, status_code=404)
++    return JSONResponse(tab_manifest(b64config, tab_slug(tab)))
 diff --git a/comet/services/streamings.py b/comet/services/streamings.py
 new file mode 100644
 index 0000000..c042dec
